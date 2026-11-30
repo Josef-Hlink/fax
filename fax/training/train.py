@@ -17,10 +17,10 @@ import torch
 import torch.nn.functional as F
 from loguru import logger
 from randomname import get_name
-from streaming import StreamingDataLoader
 from tensordict import TensorDict
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from fax.config import CFG, create_parser, parse_args
@@ -152,7 +152,7 @@ class Trainer(torch.nn.Module):
             directory / f'{self.run_name}.stats.json',
         )
 
-    def train_epoch(self, train_loader: StreamingDataLoader, epoch: int, n_epochs: int) -> float:
+    def train_epoch(self, train_loader: DataLoader, epoch: int, n_epochs: int) -> float:
         """Train the model on the provided dataloader for one epoch.
         Args:
             train_loader: DataLoader providing training batches.
@@ -183,7 +183,7 @@ class Trainer(torch.nn.Module):
 
         return total_loss / len(train_loader)
 
-    def validate(self, val_loader: StreamingDataLoader) -> float:
+    def validate(self, val_loader: DataLoader) -> float:
         """Evaluate the model on the provided validation dataloader.
         Args:
             val_loader: DataLoader providing validation batches.

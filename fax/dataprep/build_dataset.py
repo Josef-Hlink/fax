@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 
 """
-This script puts together the MDS datasets the agents train on: per bucket (nofox, onefox,
-twofox) a train and a val split of the requested sizes, copied out of the pools that
-slp_to_mds.py made. No replay is parsed here, so making another dataset is cheap.
+This script puts together the datasets the agents train on: per bucket (nofox, onefox, twofox)
+a train and a val split of the requested sizes, copied out of the pools that slp_to_mds.py
+made, into flat arrays of frames (see frames.py). No replay is parsed here, so making another
+dataset is cheap.
 """
 
 import sys
@@ -13,15 +14,17 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+import numpy as np
 from loguru import logger
-from streaming import MDSWriter, StreamingDataset
+from streaming import StreamingDataset
 from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
 from fax.dataprep.database import DataBase
+from fax.dataprep.frames import FramesWriter
 from fax.dataprep.index_slp import BUCKETS
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
-from fax.utils.schema import MDS_DTYPE_STR_BY_COLUMN, UNUSED_COLUMNS
+from fax.utils.schema import NP_TYPE_BY_COLUMN, UNUSED_COLUMNS
 
 
 def pick_replays(
@@ -61,8 +64,8 @@ def build_dataset(
     the columns that the agents don't use.
     """
     columns = {
-        name: dtype
-        for name, dtype in MDS_DTYPE_STR_BY_COLUMN.items()
+        name: np.dtype(dtype)
+        for name, dtype in NP_TYPE_BY_COLUMN.items()
         if not (slim and name in UNUSED_COLUMNS)
     }
     db = DataBase(db_path)
@@ -74,16 +77,7 @@ def build_dataset(
         for split, replays in splits.items():
             for r in replays:
                 wanted[r['pool_part']].append((r['pool_pos'], split))
-        writers = {
-            split: MDSWriter(
-                out=(mds_dir / bucket / split).as_posix(),
-                columns=columns,
-                compression='zstd',
-                size_limit=1 << 31,
-                exist_ok=True,
-            )
-            for split in splits
-        }
+        writers = {split: FramesWriter(mds_dir / bucket / split, columns) for split in splits}
         for part in tqdm(sorted(wanted), desc=f'Building {bucket}'):
             # unpack in a scratch directory, not in the pool
             with tempfile.TemporaryDirectory(dir=mds_dir, prefix='fax-build-') as cache:

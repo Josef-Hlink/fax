@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-Feature statistics calculation, saving, and loading for MDS datasets.
+Feature statistics calculation, saving, and loading for the datasets (see frames.py).
 Callable as script for calculating and saving stats to JSON.
 
 Largely adapted from https://github.com/ericyuegu/hal
@@ -16,10 +16,10 @@ import attr
 import numpy as np
 import numpy.ma as ma
 from loguru import logger
-from streaming import Stream, StreamingDataset
 from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
+from fax.dataprep.frames import load_frames
 from fax.utils.constants import NP_MASK_VALUE
 
 
@@ -47,18 +47,24 @@ def load_dataset_stats(path: Path) -> Dict[str, FeatureStats]:
 
 
 def calculate_dataset_stats(path: Path) -> None:
-    """Calculate and save statistics for each feature in the MDS dataset to a JSON.
+    """Calculate and save statistics for each feature in a dataset split to a JSON.
     Args:
-        path (Path): Path of the MDS dataset directory (either train or val).
+        path (Path): Path of the split directory (either train or val).
     Returns:
-        None, saves stats to stats.json in the given directory (alongside index.json).
+        None, saves stats to stats.json in the given directory (alongside frames.bin).
     """
-    dataset = StreamingDataset(streams=[Stream(local=path.as_posix())], shuffle=False, batch_size=1)
+    frames, offsets = load_frames(path)
+    names = frames.dtype.names or ()
     statistics = {}
     logger.info(f'Starting statistics calculation for dataset at {path}')
 
-    for example in tqdm(dataset, total=dataset.size, desc='Calculating statistics'):
-        for field_name, field_data in example.items():
+    # replay by replay, as the running update below always went; a replay's rows are one read
+    for start, end in tqdm(
+        zip(offsets[:-1], offsets[1:]), total=len(offsets) - 1, desc='Calculating statistics'
+    ):
+        rows = frames[start:end]
+        for field_name in names:
+            field_data = np.ascontiguousarray(rows[field_name])
             if field_name not in statistics:
                 statistics[field_name] = {
                     'count': 0,
@@ -114,7 +120,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     cfg = parse_args(args, __file__)
 
-    mds_path = cfg.paths.mds
+    mds_path = cfg.paths.mds.expanduser()
     for bucket in args.buckets:
         for split in ['train', 'val']:
             calculate_dataset_stats(mds_path / bucket / split)

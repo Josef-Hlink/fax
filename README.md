@@ -42,7 +42,7 @@ Replay parsing uses [peppi-py](https://github.com/hohav/peppi-py) (0.8.6 or newe
 It ships prebuilt wheels on PyPI, so there is nothing to clone or compile.
 
 To create a .venv and install the dependencies, run a simple `uv sync --extra peppi` in the top-level of this repo,
-or just `uv sync` if you only want to train on existing MDS files (the data prep and evaluation scripts need peppi).
+or just `uv sync` if you only want to train on existing datasets (the data prep and evaluation scripts need peppi).
 
 If you use nix, the repo's flake provides a devShell with python 3.11, uv and the library paths the wheels need (`nix develop`, or `direnv allow`).
 
@@ -86,8 +86,7 @@ Each of these archives contains \~130k high-quality\* .slp replays, totalling \~
 
 For my experiments I only needed 18.432 (16.384 training + 2.048 validation) games per bucket.
 The archives are indexed in full and converted once into pools of zstd-compressed .mds files (\~0.2MB per replay), reading the replays straight out of the archives, so no unzipped .slp files are kept around.
-The datasets the agents train on are then copied out of those pools; 18.432 games per bucket are \~12GB.
-In order for the agent to train, it will need to unpack them.
+The datasets the agents train on are then copied out of those pools, uncompressed, as one flat array of frames per split (\~3.3MB per replay with `--slim`), so that training can read the few hundred frames it samples from a game without reading the whole game.
 
 #### Full data prep pipeline
 
@@ -102,14 +101,14 @@ Note that I do not mention any paths or CLI arguments to the `uv run` commands b
 4. Run `uv run fax/dataprep/slp_to_mds.py` to convert every indexed replay into pools of zstd-compressed MDS shards, one pool per bucket and archive.
     This is the slow step, at 2 to 3 seconds per replay and core: about 7 hours per archive with 16 workers.
     It goes on where it left off when interrupted, and once an archive is converted you can delete it; keep the index.
-5. Run `uv run fax/dataprep/build_dataset.py` to copy `n-samples` + `n-val-samples` replays per bucket out of the pools into the datasets for training.
+5. Run `uv run fax/dataprep/build_dataset.py` to copy `n-samples` + `n-val-samples` replays per bucket out of the pools into the datasets for training (`frames.bin` and its index per split, see [frames.py](fax/dataprep/frames.py)).
+    For 32.768 + 4.096 replays that is about 25 minutes and 120 to 150GB per bucket; put the bucket you train on on your fastest disk.
     No replay is parsed here, so making another dataset later is cheap.
     The index remembers which split a replay went to, so a bigger dataset contains the smaller one.
     With `--slim` the datasets leave out the projectiles and ranks, which the agents don't use: that is 42% less to store and to read while training.
 6. Run `uv run fax/dataprep/stats.py` to calculate the statistics for each of the input features in the datasets.
     These stats are needed for input normalization during training.
-    Note that this script will unpack the .mds files, so make sure you have enough disk space; \~20x the size of the compressed sets should be safe.
-    The stats calculation (including unpacking) cost me just under one hour.
+    This takes a few minutes per bucket.
 
 \* _high-quality in the sense that the replays are from ranked netplay matches (diamond+, so the players are at least decent), and fox is well-represented in the dataset.
 However; not all files were usable (corrupted files, unfinished games, etc.).
