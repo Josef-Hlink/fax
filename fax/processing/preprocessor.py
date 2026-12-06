@@ -46,7 +46,7 @@ class Preprocessor:
         self.normalization_fn_by_feature_name: Dict[str, Transformation] = {}  # TODO: check used
         self.seq_len = cfg.model.seq_len
 
-        self.input_config = get_input_config()
+        self.input_config = get_input_config(cfg.model.inputs)
         self.target_config = get_target_config()
         self.postprocess_config = get_postprocess_config()
 

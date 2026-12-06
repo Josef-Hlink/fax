@@ -32,6 +32,7 @@ from .transformations import (
     sample_main_stick_coarse,
     sample_single_button,
     standardize,
+    standardize_clip,
 )
 
 
@@ -69,28 +70,57 @@ class InputConfig:
         return sum(shape[0] for shape in self.input_shapes_by_head.values())
 
 
-def get_input_config() -> InputConfig:
-    """
-    Baseline input features.
+BASE_PLAYER_FEATURES: Tuple[str, ...] = (
+    'character',
+    'action',
+    'percent',
+    'stock',
+    'facing',
+    'invulnerable',
+    'jumps_left',
+    'on_ground',
+    'shield_strength',
+    'position_x',
+    'position_y',
+)
 
-    Separate embedding heads for stage, character, & action.
-    No controller, no platforms, no projectiles.
+# 'extended' adds how far each player is into their animation, how long they are stuck in hitstun
+# or hitlag, and how fast they move (by themselves and from being hit). Without these, the model
+# has to infer from the frame history when either player can act again. Heavy tails (hitstun up
+# to ~400 frames, speeds up to ~18σ) are clipped at 5σ. invulnerability_left is left out: it is
+# 0 in every replay.
+EXTENDED_PLAYER_FEATURES: Tuple[str, ...] = (
+    'action_frame',
+    'hitstun_left',
+    'hitlag_left',
+    'speed_air_x_self',
+    'speed_ground_x_self',
+    'speed_y_self',
+    'speed_x_attack',
+    'speed_y_attack',
+)
+
+INPUT_SETS = ('base', 'extended')
+
+# player features the model embeds instead of reading as numbers
+_EMBEDDED_PLAYER_FEATURES = ('character', 'action')
+
+
+def get_input_config(inputs: str = 'base') -> InputConfig:
     """
+    Input features of the set named `inputs`.
+
+    Separate embedding heads for stage, character, & action, plus the previous frame's controller.
+    No platforms, no projectiles.
+    """
+    assert inputs in INPUT_SETS, f'inputs must be one of {INPUT_SETS}, got {inputs!r}'
+    player_features = BASE_PLAYER_FEATURES
+    if inputs == 'extended':
+        player_features += EXTENDED_PLAYER_FEATURES
+    n_numeric = len([f for f in player_features if f not in _EMBEDDED_PLAYER_FEATURES])
 
     return InputConfig(
-        player_features=(
-            'character',
-            'action',
-            'percent',
-            'stock',
-            'facing',
-            'invulnerable',
-            'jumps_left',
-            'on_ground',
-            'shield_strength',
-            'position_x',
-            'position_y',
-        ),
+        player_features=player_features,
         transformation_by_feature_name={
             # Shared/embedded features are passed unchanged, to be embedded by model
             'stage': cast_int32,
@@ -106,6 +136,12 @@ def get_input_config() -> InputConfig:
             'shield_strength': invert_and_normalize,
             'position_x': standardize,
             'position_y': standardize,
+            # unused features would be taken for non-player ones, so only the set's own
+            **{
+                feature: standardize_clip
+                for feature in player_features
+                if feature in EXTENDED_PLAYER_FEATURES
+            },
             'controller': partial(concat_controller_inputs, target_config=get_target_config()),
         },
         frame_offsets_by_input={
@@ -121,7 +157,7 @@ def get_input_config() -> InputConfig:
             'controller': ('controller',),
         },
         input_shapes_by_head={
-            'gamestate': (2 * 9,),  # 2x for ego and opponent
+            'gamestate': (2 * n_numeric,),  # 2x for ego and opponent
             'controller': (get_target_config().target_size,),
             'stage': (STAGE_EMBEDDING_DIM,),
             'ego_character': (CHARACTER_EMBEDDING_DIM,),

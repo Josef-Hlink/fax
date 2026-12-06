@@ -79,6 +79,7 @@ class ModelCFG:
     emb_dim: int
     dropout: float
     gamma: float
+    inputs: str
 
 
 @attr.s(auto_attribs=True, frozen=True)

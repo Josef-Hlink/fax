@@ -103,13 +103,18 @@ def cpu_worker(
 
                 sharded_model_input: TensorDict = shared_batched_model_input[rank]
                 # update our rank of the shared buffer with the last frame
-                sharded_model_input.update_(model_inputs[-1], non_blocking=True)
+                sharded_model_input.update_(
+                    pad_gamestate(model_inputs[-1], sharded_model_input), non_blocking=True
+                )
                 if opponent_preprocessor is not None:
                     opponent_inputs = opponent_preprocessor.preprocess_inputs(
                         gamestate_td, get_opponent(player)
                     )
                     shared_batched_model_input[opponent_rank].update_(
-                        opponent_inputs[-1], non_blocking=True
+                        pad_gamestate(
+                            opponent_inputs[-1], shared_batched_model_input[opponent_rank]
+                        ),
+                        non_blocking=True,
                     )
 
                 model_input_ready_flag.set()
@@ -353,8 +358,16 @@ def run_closed_loop_evaluation(
 
     # Share and pin buffers in CPU memory for transferring model inputs and outputs
     mock_framedata_L = mock_framedata_as_tensordict(preprocessor.trajectory_sampling_len)
-    # Store only a single time step to minimize copying
-    mock_model_inputs_ = preprocessor.preprocess_inputs(mock_framedata_L, player)[-1]
+    # Store only a single time step to minimize copying; agents with different input sets share
+    # the buffer, which is as wide as the widest, and each model reads only its own columns
+    mock_model_inputs_ = max(
+        (
+            p.preprocess_inputs(mock_framedata_L, player)[-1]
+            for p in (preprocessor, opponent_preprocessor)
+            if p is not None
+        ),
+        key=lambda td: td['gamestate'].shape[-1],
+    )
     # batch_size == n_rows
     shared_batched_model_input_B: TensorDict = torch.stack(
         [mock_model_inputs_ for _ in range(n_rows)],
@@ -454,6 +467,15 @@ def matchup_from_run_type(run_type: str) -> str:
     match = re.fullmatch(r'[^-]+-([FX]v[FX])(-ft)?', run_type)
     assert match is not None, f"Run type '{run_type}' is not like <n-epochs>-<matchup>[-ft]"
     return match.group(1)
+
+
+def pad_gamestate(inputs: TensorDict, like: TensorDict) -> TensorDict:
+    """`inputs` with its gamestate padded with zeros to the width of the one in `like`."""
+    missing = like['gamestate'].shape[-1] - inputs['gamestate'].shape[-1]
+    if missing > 0:
+        inputs = inputs.clone()
+        inputs['gamestate'] = torch.nn.functional.pad(inputs['gamestate'], (0, missing))
+    return inputs
 
 
 def mock_framedata_as_tensordict(seq_len: int) -> TensorDict:

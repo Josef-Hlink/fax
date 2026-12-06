@@ -31,6 +31,8 @@ class Model(nn.Module):
         self.preprocessor = preprocessor
         self.block_size = cfg.model.seq_len
         self.input_size = preprocessor.input_size
+        # at eval, the gamestate buffer is as wide as the agent with the most inputs
+        self.gamestate_dim = preprocessor.input_config.input_shapes_by_head['gamestate'][0]
         self.n_embd = cfg.model.emb_dim
 
         self.stage_emb = nn.Embedding(NUM_STAGES, STAGE_EMBEDDING_DIM)
@@ -145,7 +147,7 @@ class Model(nn.Module):
                 self.character_emb(inputs['opponent_character']).squeeze(-2),
                 self.action_emb(inputs['ego_action']).squeeze(-2),
                 self.action_emb(inputs['opponent_action']).squeeze(-2),
-                inputs['gamestate'],
+                inputs['gamestate'][..., : self.gamestate_dim],
                 inputs['controller'],
             ],
             dim=-1,
@@ -260,7 +262,7 @@ if __name__ == '__main__':
     # simple test with random tensors
     exposed_args = {
         'BASE': 'debug',
-        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma',
+        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs',
         'TRAINING': 'batch-size',
     }
     parser = create_parser(exposed_args)

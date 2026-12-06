@@ -20,6 +20,7 @@ seq-len = 256
 emb-dim = 256
 dropout = 0.1
 gamma = 0.999
+inputs = "base"
 [OPTIM]
 lr = 3e-4
 wd = 1e-2

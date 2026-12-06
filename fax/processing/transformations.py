@@ -46,6 +46,11 @@ def standardize(array: torch.Tensor, stats: FeatureStats) -> torch.Tensor:
     return ((array - stats.mean) / stats.std).to(torch.float32)
 
 
+def standardize_clip(array: torch.Tensor, stats: FeatureStats, bound: float = 5.0) -> torch.Tensor:
+    """Standardize feature to mean 0 and std 1, clipped to [-bound, bound] for heavy tails."""
+    return standardize(array, stats).clamp(-bound, bound)
+
+
 def union(array_1: torch.Tensor, array_2: torch.Tensor) -> torch.Tensor:
     """Perform logical OR of two features."""
     return array_1 | array_2
