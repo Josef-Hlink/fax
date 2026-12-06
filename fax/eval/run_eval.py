@@ -232,7 +232,7 @@ def _gpu_worker(
         compiled_model = torch.compile(model, mode='default')
         try:
             with torch.no_grad():
-                compiled_model(context_window_BL[:n_workers])
+                compiled_model(context_window_BL[:n_workers], temperature=cfg.eval.temperature)
             models[a] = compiled_model
             logger.debug('Warmup step finished')
         except Exception as e:
@@ -293,7 +293,10 @@ def _gpu_worker(
         with torch.no_grad():
             # every agent plays its own slice of the batch
             outputs = [
-                model(context_window_BL[a * n_workers : (a + 1) * n_workers])
+                model(
+                    context_window_BL[a * n_workers : (a + 1) * n_workers],
+                    temperature=cfg.eval.temperature,
+                )
                 for a, model in enumerate(models)
             ]
             outputs_BL: TensorDict = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)  # type: ignore

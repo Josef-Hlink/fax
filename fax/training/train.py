@@ -173,7 +173,7 @@ class Trainer(torch.nn.Module):
             targets = batch['targets'].to(self.device)
 
             self.optimizer.zero_grad()
-            outputs = self.model(inputs)
+            outputs = self.model(inputs, targets)
             loss = compute_loss(outputs, targets)
             loss.backward()
             self.optimizer.step()
@@ -201,7 +201,7 @@ class Trainer(torch.nn.Module):
             for batch in tqdm(val_loader, desc=f'validating'):
                 inputs = batch['inputs'].to(self.device)
                 targets = batch['targets'].to(self.device)
-                outputs = self.model(inputs)
+                outputs = self.model(inputs, targets)
                 loss = compute_loss(outputs, targets)
                 total_loss += loss.item()
 
@@ -245,7 +245,7 @@ if __name__ == '__main__':
     exposed_args = {
         'PATHS': 'mds weights',
         'BASE': 'seed debug wandb n-gpus',
-        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs',
+        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs heads',
         'OPTIM': 'lr wd b1 b2',
         'TRAINING': '*',  # NOTE: this exposes all exp args
     }

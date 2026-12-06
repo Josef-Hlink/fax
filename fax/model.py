@@ -19,11 +19,20 @@ from fax.utils.constants import (
     STAGE_EMBEDDING_DIM,
 )
 
+HEADS = ('detached', 'autoregressive')
+
 
 class Model(nn.Module):
     """
-    GPT with 4 MLP heads for controller components.
-    Order: c_stick -> main_stick -> buttons -> shoulder (each head sees previous via detached concat).
+    GPT with 4 MLP heads for controller components, in the order c_stick -> main_stick -> buttons
+    -> shoulder; each head also sees the ones before it.
+
+    With heads 'detached', a head sees the earlier heads' logits. Those are a function of the
+    same transformer output, so the heads are in effect independent, and play samples each part
+    of a press on its own. With 'autoregressive', a head sees the earlier parts of the press as
+    one-hots: in training the true ones (teacher forcing), in play the ones just sampled, so the
+    press is drawn from the joint distribution, e.g. B together with the stick direction it goes
+    with.
     """
 
     def __init__(self, preprocessor: Preprocessor, cfg: CFG) -> None:
@@ -34,6 +43,8 @@ class Model(nn.Module):
         # at eval, the gamestate buffer is as wide as the agent with the most inputs
         self.gamestate_dim = preprocessor.input_config.input_shapes_by_head['gamestate'][0]
         self.n_embd = cfg.model.emb_dim
+        assert cfg.model.heads in HEADS, f'heads must be one of {HEADS}, got {cfg.model.heads!r}'
+        self.heads = cfg.model.heads
 
         self.stage_emb = nn.Embedding(NUM_STAGES, STAGE_EMBEDDING_DIM)
         self.character_emb = nn.Embedding(NUM_CHARACTERS, CHARACTER_EMBEDDING_DIM)
@@ -97,7 +108,14 @@ class Model(nn.Module):
             for mod in m.modules():
                 self._init_weights(mod)
 
-    def forward(self, inputs: TensorDict) -> TensorDict:
+    def forward(
+        self, inputs: TensorDict, targets: TensorDict | None = None, temperature: float = 1.0
+    ) -> TensorDict:
+        """
+        Logits of every head. Autoregressive heads condition on `targets` (training and
+        validation) or, without them, sample the press at `temperature` (play): each head's
+        logits then put all mass on its sample, so sampling them again returns the same press.
+        """
         B, L, _ = inputs['gamestate'].shape
         assert L <= self.block_size, f'seq len {L} > block_size {self.block_size}'
 
@@ -107,6 +125,9 @@ class Model(nn.Module):
         for block in cast(nn.ModuleList, self.transformer['h']):
             x = block(x)
         x = cast(nn.LayerNorm, self.transformer['ln_f'])(x)  # (B, L, D)
+
+        if self.heads == 'autoregressive':
+            return self._decode_autoregressive(x, targets, temperature)
 
         # decode with detached chaining
         c_stick = self.c_stick_head(x)
@@ -127,6 +148,30 @@ class Model(nn.Module):
         )
 
     # private helper methods
+    def _decode_autoregressive(
+        self, x: torch.Tensor, targets: TensorDict | None, temperature: float
+    ) -> TensorDict:
+        B, L, _ = x.shape
+        heads = {
+            'c_stick': self.c_stick_head,
+            'main_stick': self.main_stick_head,
+            'buttons': self.button_head,
+            'shoulder': self.shoulder_head,
+        }
+        outputs: dict[str, torch.Tensor] = {}
+        previous: list[torch.Tensor] = []  # one-hots of the heads so far
+        for name, head in heads.items():
+            logits = head(torch.cat([x, *previous], dim=-1))
+            if targets is not None:
+                chosen = targets[name].to(x.dtype)
+            else:
+                index = torch.distributions.Categorical(logits=logits / temperature).sample()
+                chosen = F.one_hot(index, logits.shape[-1]).to(x.dtype)
+                logits = (chosen - 1) * 1e4
+            outputs[name] = logits
+            previous.append(chosen)
+        return TensorDict(outputs, batch_size=(B, L))
+
     def _init_weights(self, module) -> None:
         if isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -262,7 +307,7 @@ if __name__ == '__main__':
     # simple test with random tensors
     exposed_args = {
         'BASE': 'debug',
-        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs',
+        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs heads',
         'TRAINING': 'batch-size',
     }
     parser = create_parser(exposed_args)

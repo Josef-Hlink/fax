@@ -80,6 +80,7 @@ class ModelCFG:
     dropout: float
     gamma: float
     inputs: str
+    heads: str
 
 
 @attr.s(auto_attribs=True, frozen=True)

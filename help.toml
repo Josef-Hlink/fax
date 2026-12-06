@@ -20,6 +20,7 @@ seq-len = "Number of contiguous frames in each training sample."
 emb-dim = "Embedding dimension."  # TODO: has to be same as seq-len?
 dropout = "Dropout rate."
 gamma = "Discount factor for future rewards in closed-loop evaluation."
+heads = "How each controller head sees the ones before it: detached (their logits, so in effect not at all) or autoregressive (the true press in training, its own sample in play)."
 inputs = "Input feature set: base (position, percent, ...) or extended (also animation frame, hitstun, hitlag, speeds)."
 [OPTIM]
 lr = "Learning rate."  # TODO: refer to docs for these params
