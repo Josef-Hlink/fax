@@ -8,10 +8,12 @@ This script brings together the dataloader, model, and training loop
 to demonstrate how all components interact.
 """
 
+import json
 import random
 import shutil
 from pathlib import Path
 
+import attr
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -23,7 +25,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from fax.config import CFG, create_parser, parse_args
+from fax.config import CFG, create_parser, model_cfg_path, parse_args
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.training.dataloader import get_dataloaders
@@ -144,8 +146,10 @@ class Trainer(torch.nn.Module):
         self.scheduler = CosineAnnealingLR(self.optimizer, T_max=total_steps, eta_min=1e-6)
 
     def save_weights(self, directory: Path) -> None:
-        """Save the model, together with the stats its inputs are normalized with."""
-        torch.save(self.model.state_dict(), directory / f'{self.run_name}.pth')
+        """Save the model, together with its config and the stats its inputs are normalized with."""
+        weights_path = directory / f'{self.run_name}.pth'
+        torch.save(self.model.state_dict(), weights_path)
+        model_cfg_path(weights_path).write_text(json.dumps(attr.asdict(self.cfg.model), indent=2))
         bucket = MATCHUP_TO_BUCKET[self.cfg.training.matchup]
         shutil.copyfile(
             self.cfg.paths.mds / bucket / 'train' / 'stats.json',

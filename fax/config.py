@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tomllib
@@ -215,6 +216,26 @@ def parse_args(args: Namespace, caller: str) -> CFG:
         for key, value in section.__dict__.items():
             logger.debug(f'Config {section_name}.{key} = {value}')
     return cfg
+
+
+def model_cfg_path(weights_path: Path) -> Path:
+    """Where training saves the model config of the weights at `weights_path`."""
+    return weights_path.with_suffix('.model.json')
+
+
+def with_model_cfg(cfg: CFG, weights_path: Path) -> CFG:
+    """
+    `cfg` with the model config that the weights at `weights_path` were trained with, so agents
+    of different shapes can play each other. Fields the saved config lacks (it predates them), and
+    the whole config of weights saved before training wrote one, come from `cfg.model`.
+    """
+    path = model_cfg_path(weights_path)
+    if not path.exists():
+        return cfg
+    saved = json.loads(path.read_text())
+    fields = {f.name for f in attr.fields(ModelCFG)}
+    model = attr.evolve(cfg.model, **{k: v for k, v in saved.items() if k in fields})
+    return attr.evolve(cfg, model=model)
 
 
 def get_cfg_defaults() -> CFG:

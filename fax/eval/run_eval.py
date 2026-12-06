@@ -21,7 +21,7 @@ import torch.multiprocessing as mp
 from loguru import logger
 from tensordict import TensorDict
 
-from fax.config import CFG, create_parser, parse_args, setup_logger
+from fax.config import CFG, create_parser, parse_args, setup_logger, with_model_cfg
 from fax.model import Model
 from fax.utils.constants import Player, get_opponent
 from fax.utils.emulator_helper import EmulatorManager, find_open_udp_ports, Matchup
@@ -204,7 +204,8 @@ def _gpu_worker(
         agents.append((p2_weights_path, p2_stats_path))
     models: List[torch.nn.Module] = []
     for weights_path, agent_stats_path in agents:
-        model = Model(Preprocessor(cfg, agent_stats_path), cfg)
+        agent_cfg = with_model_cfg(cfg, weights_path)
+        model = Model(Preprocessor(agent_cfg, agent_stats_path), agent_cfg)
         with open(weights_path, 'rb') as f:
             logger.debug(f'Loading model weights from {weights_path}...')
             model.load_state_dict(torch.load(f, map_location='cpu'))
@@ -333,10 +334,12 @@ def run_closed_loop_evaluation(
 ) -> None:
     mp.set_start_method('spawn', force=True)
     device: torch.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    preprocessor = Preprocessor(cfg, stats_path)
+    preprocessor = Preprocessor(with_model_cfg(cfg, p1_weights_path), stats_path)
     opponent_preprocessor = None
     if p2_weights_path is not None:
-        opponent_preprocessor = Preprocessor(cfg, p2_stats_path)
+        opponent_preprocessor = Preprocessor(with_model_cfg(cfg, p2_weights_path), p2_stats_path)
+        # both agents' frames go into one context window
+        assert opponent_preprocessor.seq_len == preprocessor.seq_len, 'agents differ in seq_len'
     n_workers = cfg.eval.n_workers
     # with a second agent, the shared buffers get a second half for the opponents' view
     n_rows = n_workers * (1 if p2_weights_path is None else 2)
