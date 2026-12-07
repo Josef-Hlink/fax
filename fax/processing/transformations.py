@@ -15,9 +15,13 @@ from tensordict import TensorDict
 from fax.dataprep.stats import FeatureStats
 from fax.utils.constants import (
     INCLUDED_BUTTONS,
+    NUM_PROJECTILE_TYPES,
+    PROJECTILE_SLOT_FEATURES,
     SHOULDER_CENTERS,
     STICK_CENTERS,
+    Player,
 )
+from fax.utils.schema import N_PROJECTILE_SLOTS
 
 # for type hinting
 Transformation = Callable[..., torch.Tensor]
@@ -49,6 +53,63 @@ def standardize(array: torch.Tensor, stats: FeatureStats) -> torch.Tensor:
 def standardize_clip(array: torch.Tensor, stats: FeatureStats, bound: float = 5.0) -> torch.Tensor:
     """Standardize feature to mean 0 and std 1, clipped to [-bound, bound] for heavy tails."""
     return standardize(array, stats).clamp(-bound, bound)
+
+
+# Fixed scales for projectiles, from the twofox train stats (position std 57 / 31, speeds about
+# 1-1.5 std): per slot, the stats would mix empty slots in, and a scale per slot means nothing.
+PROJECTILE_POSITION_SCALE = (57.0, 31.0)
+PROJECTILE_SPEED_SCALE = 2.0
+PROJECTILE_AGE_SCALE = 60.0
+
+
+def _projectile_columns(sample_T: TensorDict, field: str) -> torch.Tensor:
+    """One projectile field of every slot, as (T, N_PROJECTILE_SLOTS)."""
+    names = [f'projectile{slot}_{field}' for slot in range(N_PROJECTILE_SLOTS)]
+    missing = [name for name in names if name not in sample_T.keys()]
+    assert not missing, (
+        f'inputs "projectiles" need the projectile columns, which slim datasets leave out '
+        f'(missing {missing[0]}, ...)'
+    )
+    return torch.stack([sample_T[name] for name in names], dim=-1)
+
+
+def projectile_types(sample_T: TensorDict, ego: Player) -> torch.Tensor:
+    """Type of the projectile in each slot as an embedding index: 0 for an empty slot."""
+    return (
+        (_projectile_columns(sample_T, 'type') + 1)
+        .clamp(0, NUM_PROJECTILE_TYPES - 1)
+        .to(torch.int32)
+    )
+
+
+def encode_projectiles(sample_T: TensorDict, ego: Player) -> torch.Tensor:
+    """
+    The projectiles on screen, seen from `ego`, as (T, N_PROJECTILE_SLOTS * 9): per slot whether
+    it holds one, whether ego or the opponent owns it, its age, its position relative to ego, and
+    its speed. Empty slots are all zeros; the model pools over slots, so their order is moot.
+    """
+    present = (_projectile_columns(sample_T, 'type') >= 0).to(torch.float32)
+    owner = _projectile_columns(sample_T, 'owner')
+    ego_owner = 1 if ego == 'p1' else 2
+    dx = _projectile_columns(sample_T, 'position_x') - sample_T[f'{ego}_position_x'].unsqueeze(-1)
+    dy = _projectile_columns(sample_T, 'position_y') - sample_T[f'{ego}_position_y'].unsqueeze(-1)
+    slots = torch.stack(
+        [
+            present,
+            (owner == ego_owner).to(torch.float32),
+            ((owner != ego_owner) & (owner != 0)).to(torch.float32),
+            _projectile_columns(sample_T, 'frame') / PROJECTILE_AGE_SCALE,
+            dx / PROJECTILE_POSITION_SCALE[0],
+            dy / PROJECTILE_POSITION_SCALE[1],
+            _projectile_columns(sample_T, 'speed_x') / PROJECTILE_SPEED_SCALE,
+            _projectile_columns(sample_T, 'speed_y') / PROJECTILE_SPEED_SCALE,
+            _projectile_columns(sample_T, 'subtype').clamp(0, 5) / 5,
+        ],
+        dim=-1,
+    ).to(torch.float32)
+    assert slots.shape[-1] == PROJECTILE_SLOT_FEATURES
+    slots = (slots.clamp(-5.0, 5.0) * present.unsqueeze(-1)).nan_to_num(0.0)
+    return slots.flatten(-2)
 
 
 def union(array_1: torch.Tensor, array_2: torch.Tensor) -> torch.Tensor:

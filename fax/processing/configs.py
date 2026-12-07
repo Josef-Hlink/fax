@@ -12,6 +12,7 @@ from fax.utils.constants import (
     ACTION_EMBEDDING_DIM,
     CHARACTER_EMBEDDING_DIM,
     INCLUDED_BUTTONS,
+    PROJECTILE_ENCODING_DIM,
     SHOULDER_CENTERS,
     STAGE_EMBEDDING_DIM,
     STICK_CENTERS,
@@ -24,9 +25,11 @@ from .transformations import (
     encode_buttons_one_hot,
     encode_c_stick_one_hot_coarse,
     encode_main_stick_one_hot_coarse,
+    encode_projectiles,
     encode_shoulder_one_hot_coarse,
     invert_and_normalize,
     normalize,
+    projectile_types,
     sample_analog_shoulder_coarse,
     sample_c_stick_coarse,
     sample_main_stick_coarse,
@@ -100,7 +103,10 @@ EXTENDED_PLAYER_FEATURES: Tuple[str, ...] = (
     'speed_y_attack',
 )
 
-INPUT_SETS = ('base', 'extended')
+# 'projectiles' is 'extended' plus what is flying around: Fox's and Falco's lasers, Sheik's
+# needles, Peach's turnips, ... Each slot is encoded on its own and the model pools over them. It
+# needs datasets built without --slim.
+INPUT_SETS = ('base', 'extended', 'projectiles')
 
 # player features the model embeds instead of reading as numbers
 _EMBEDDED_PLAYER_FEATURES = ('character', 'action')
@@ -111,12 +117,13 @@ def get_input_config(inputs: str = 'base') -> InputConfig:
     Input features of the set named `inputs`.
 
     Separate embedding heads for stage, character, & action, plus the previous frame's controller.
-    No platforms, no projectiles.
+    No platforms; projectiles only in the set 'projectiles'.
     """
     assert inputs in INPUT_SETS, f'inputs must be one of {INPUT_SETS}, got {inputs!r}'
     player_features = BASE_PLAYER_FEATURES
-    if inputs == 'extended':
+    if inputs in ('extended', 'projectiles'):
         player_features += EXTENDED_PLAYER_FEATURES
+    projectiles = inputs == 'projectiles'
     n_numeric = len([f for f in player_features if f not in _EMBEDDED_PLAYER_FEATURES])
 
     return InputConfig(
@@ -143,6 +150,11 @@ def get_input_config(inputs: str = 'base') -> InputConfig:
                 if feature in EXTENDED_PLAYER_FEATURES
             },
             'controller': partial(concat_controller_inputs, target_config=get_target_config()),
+            **(
+                {'projectile_type': projectile_types, 'projectiles': encode_projectiles}
+                if projectiles
+                else {}
+            ),
         },
         frame_offsets_by_input={
             'controller': -1,
@@ -155,7 +167,13 @@ def get_input_config(inputs: str = 'base') -> InputConfig:
             'ego_action': ('ego_action',),
             'opponent_action': ('opponent_action',),
             'controller': ('controller',),
+            **(
+                {'projectile_type': ('projectile_type',), 'projectiles': ('projectiles',)}
+                if projectiles
+                else {}
+            ),
         },
+        # projectile_type has no entry: the model embeds it inside the projectile encoder
         input_shapes_by_head={
             'gamestate': (2 * n_numeric,),  # 2x for ego and opponent
             'controller': (get_target_config().target_size,),
@@ -164,6 +182,7 @@ def get_input_config(inputs: str = 'base') -> InputConfig:
             'opponent_character': (CHARACTER_EMBEDDING_DIM,),
             'ego_action': (ACTION_EMBEDDING_DIM,),
             'opponent_action': (ACTION_EMBEDDING_DIM,),
+            **({'projectiles': (PROJECTILE_ENCODING_DIM,)} if projectiles else {}),
         },
     )
 

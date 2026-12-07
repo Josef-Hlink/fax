@@ -363,14 +363,17 @@ def run_closed_loop_evaluation(
     mock_framedata_L = mock_framedata_as_tensordict(preprocessor.trajectory_sampling_len)
     # Store only a single time step to minimize copying; agents with different input sets share
     # the buffer, which is as wide as the widest, and each model reads only its own columns
-    mock_model_inputs_ = max(
-        (
-            p.preprocess_inputs(mock_framedata_L, player)[-1]
-            for p in (preprocessor, opponent_preprocessor)
-            if p is not None
-        ),
-        key=lambda td: td['gamestate'].shape[-1],
-    )
+    # (and has the projectile columns if either agent reads them)
+    mock_inputs = [
+        p.preprocess_inputs(mock_framedata_L, player)[-1]
+        for p in (preprocessor, opponent_preprocessor)
+        if p is not None
+    ]
+    mock_model_inputs_ = max(mock_inputs, key=lambda td: td['gamestate'].shape[-1]).clone()
+    for td in mock_inputs:
+        for key in td.keys():
+            if key not in mock_model_inputs_.keys():
+                mock_model_inputs_[key] = td[key]
     # batch_size == n_rows
     shared_batched_model_input_B: TensorDict = torch.stack(
         [mock_model_inputs_ for _ in range(n_rows)],

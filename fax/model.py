@@ -15,7 +15,11 @@ from fax.utils.constants import (
     CHARACTER_EMBEDDING_DIM,
     NUM_ACTIONS,
     NUM_CHARACTERS,
+    NUM_PROJECTILE_TYPES,
     NUM_STAGES,
+    PROJECTILE_ENCODING_DIM,
+    PROJECTILE_SLOT_FEATURES,
+    PROJECTILE_TYPE_EMBEDDING_DIM,
     STAGE_EMBEDDING_DIM,
 )
 
@@ -49,6 +53,19 @@ class Model(nn.Module):
         self.stage_emb = nn.Embedding(NUM_STAGES, STAGE_EMBEDDING_DIM)
         self.character_emb = nn.Embedding(NUM_CHARACTERS, CHARACTER_EMBEDDING_DIM)
         self.action_emb = nn.Embedding(NUM_ACTIONS, ACTION_EMBEDDING_DIM)
+        # inputs 'projectiles': each slot (type embedding + its numbers) through a small MLP,
+        # summed over the occupied slots
+        self.projectiles = 'projectiles' in preprocessor.input_config.input_shapes_by_head
+        if self.projectiles:
+            self.projectile_type_emb = nn.Embedding(
+                NUM_PROJECTILE_TYPES, PROJECTILE_TYPE_EMBEDDING_DIM
+            )
+            slot_in = PROJECTILE_TYPE_EMBEDDING_DIM + PROJECTILE_SLOT_FEATURES
+            self.projectile_mlp = nn.Sequential(
+                nn.Linear(slot_in, 2 * PROJECTILE_ENCODING_DIM),
+                nn.GELU(),
+                nn.Linear(2 * PROJECTILE_ENCODING_DIM, PROJECTILE_ENCODING_DIM),
+            )
 
         self.transformer = nn.ModuleDict(
             dict(
@@ -180,13 +197,23 @@ class Model(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    def _encode_projectiles(self, inputs: TensorDict) -> torch.Tensor:
+        """(B, L, PROJECTILE_ENCODING_DIM): the encoded slots, summed over the occupied ones."""
+        types = self.projectile_type_emb(inputs['projectile_type'])  # (B, L, S, E)
+        slots = inputs['projectiles'].unflatten(-1, (types.shape[-2], PROJECTILE_SLOT_FEATURES))
+        encoded = self.projectile_mlp(torch.cat([types, slots], dim=-1))  # (B, L, S, P)
+        present = slots[..., :1]  # 1 for an occupied slot, 0 for an empty one
+        return (encoded * present).sum(dim=-2)
+
     def _embed_inputs(self, inputs: TensorDict) -> torch.Tensor:
         """Expects TensorDict with following keys:
         'stage', 'ego_character', 'opponent_character',
         'ego_action', 'opponent_action', 'gamestate', 'controller'
         """
+        projectiles = [self._encode_projectiles(inputs)] if self.projectiles else []
         return torch.cat(
             [
+                *projectiles,
                 self.stage_emb(inputs['stage']).squeeze(-2),
                 self.character_emb(inputs['ego_character']).squeeze(-2),
                 self.character_emb(inputs['opponent_character']).squeeze(-2),

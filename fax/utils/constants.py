@@ -219,6 +219,12 @@ STICK_CENTERS: np.ndarray = np.array(
 STAGE_EMBEDDING_DIM: int = 4
 CHARACTER_EMBEDDING_DIM: int = 12
 ACTION_EMBEDDING_DIM: int = 32
+PROJECTILE_TYPE_EMBEDDING_DIM: int = 8
+# libmelee ProjectileType values run from 6 to 255 (unknown); an empty slot has type -1
+NUM_PROJECTILE_TYPES: int = 257
+# numbers per projectile slot (see encode_projectiles) and the width of the pooled encoding
+PROJECTILE_SLOT_FEATURES: int = 9
+PROJECTILE_ENCODING_DIM: int = 32
 
 
 ########
