@@ -42,7 +42,10 @@ def train(cfg: CFG) -> None:
         # no need to load (and validate on) the same data twice
         fvf_train_loader, fvf_val_loader = own_train_loader, own_val_loader
     else:
-        fvf_train_loader, fvf_val_loader = get_dataloaders(cfg, 'FvF')
+        # the FvF train split is only needed to finetune, so it may be absent otherwise
+        fvf_train_loader, fvf_val_loader = get_dataloaders(
+            cfg, 'FvF', train=cfg.training.n_finetune_epochs > 0
+        )
 
     # initialize trainer (seeds the RNGs, so the model has to be built after it)
     trainer = Trainer(cfg)

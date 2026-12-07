@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
-from typing import Any, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -108,7 +108,9 @@ def split_dir(cfg: CFG, matchup: str, split: str) -> Path:
     return (cfg.paths.mds / MATCHUP_TO_BUCKET[matchup]).expanduser() / split
 
 
-def get_dataloaders(cfg: CFG, matchup: str) -> Tuple[DataLoader, DataLoader]:
+def get_dataloaders(
+    cfg: CFG, matchup: str, train: bool = True
+) -> Tuple[Optional[DataLoader], DataLoader]:
     """
     Create train and validation dataloaders.
 
@@ -117,15 +119,18 @@ def get_dataloaders(cfg: CFG, matchup: str) -> Tuple[DataLoader, DataLoader]:
     Args:
         cfg: Training configuration containing batch size, num workers, etc.
         matchup: Matchup string to determine which bucket to use.
+        train: If False, skip the train split (it need not exist) and return None in its place.
 
     Returns:
         Tuple of (train_loader, val_loader)
     """
-    loaders = []
+    loaders: list = [] if train else [None]
     for split, n_samples in (
         ('train', cfg.training.n_samples),
         ('val', cfg.training.n_val_samples),
     ):
+        if split == 'train' and not train:
+            continue
         dataset = FAXDataset(cfg, matchup, split)
         loaders.append(
             DataLoader(
