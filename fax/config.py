@@ -55,6 +55,7 @@ class TrainingCFG:
     n_finetune_epochs: int
     finetune_lr_frac: float
     both_perspectives: bool
+    n_replays: int
 
     def __attrs_post_init__(self):
         """Validate batch_size, n_samples, n_val_samples, and matchup."""
@@ -66,7 +67,7 @@ class TrainingCFG:
         if self.n_val_samples & (self.n_val_samples - 1) != 0:
             raise ValueError(f'n_val_samples must be a power of 2, got {self.n_val_samples}')
         # matchup checks
-        allowed_matchups = ['FvF', 'FvX', 'XvF', 'XvX']
+        allowed_matchups = ['FvF', 'FvX', 'XvF', 'XvX', 'FvA']
         if self.matchup not in allowed_matchups:
             raise ValueError(f'matchup must be one of {allowed_matchups}, got {self.matchup}')
 

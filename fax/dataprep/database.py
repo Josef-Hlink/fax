@@ -121,6 +121,8 @@ class DataBase:
             'file_name',
             'archive',
             'member',
+            'p1char',
+            'p2char',
             'p1rank',
             'p2rank',
             'split',

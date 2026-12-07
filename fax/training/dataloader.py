@@ -10,7 +10,7 @@ from tensordict import TensorDict
 from torch.utils.data import DataLoader, Dataset, RandomSampler
 
 from fax.config import CFG, create_parser, parse_args
-from fax.dataprep.frames import load_frames
+from fax.dataprep.frames import load_egos, load_frames
 from fax.processing.preprocessor import Preprocessor, convert_ndarray_to_tensordict
 from fax.utils.constants import MATCHUP_TO_BUCKET, Player
 
@@ -48,11 +48,23 @@ class FAXDataset(Dataset):
         self.preprocessor = Preprocessor(cfg)
         self.window = self.preprocessor.trajectory_sampling_len
         assert (np.diff(self.offsets) >= self.window).all(), 'a replay is shorter than a window'
+        # FvA: which players of each replay are a Fox the set was built for
+        self.egos = load_egos(split_dir(cfg, matchup, split)) if matchup == 'FvA' else None
+        # the replays this dataset draws from: all, or with n_replays a subset of the train split.
+        # The subset is a prefix of one fixed permutation, whatever the run's seed, so a smaller
+        # subset is part of every larger one
+        n_all = len(self.offsets) - 1
+        self.replays = np.arange(n_all)
+        if split == 'train' and cfg.training.n_replays > 0:
+            n = cfg.training.n_replays
+            assert n <= n_all, f'n_replays is {n}, but the train split has only {n_all} replays'
+            self.replays = np.sort(np.random.default_rng(0).permutation(n_all)[:n])
 
     def __len__(self) -> int:
-        return len(self.offsets) - 1
+        return len(self.replays)
 
     def __getitem__(self, idx: int) -> TensorDict:
+        idx = int(self.replays[idx])
         # read a random window of the replay
         start, end = int(self.offsets[idx]), int(self.offsets[idx + 1])
         start += random.randint(0, end - start - self.window)
@@ -66,6 +78,13 @@ class FAXDataset(Dataset):
             ego: Player = random.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
         elif self.matchup == 'FvX':
             ego: Player = 'p1' if sample_td['p1_character'][0] == FOX else 'p2'
+        elif self.matchup == 'FvA':
+            # the qualifying Fox; when both are, either in training and player 1 in validation
+            egos = int(self.egos[idx])  # type: ignore[index]
+            if egos == 3:
+                ego = random.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
+            else:
+                ego = 'p1' if egos == 1 else 'p2'
         else:  # matchup == 'XvF'
             ego: Player = 'p1' if sample_td['p2_character'][0] == FOX else 'p2'
 

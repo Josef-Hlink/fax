@@ -237,4 +237,6 @@ MATCHUP_TO_BUCKET: Final[Dict[str, str]] = {
     'FvX': 'onefox',
     'XvF': 'onefox',
     'XvX': 'nofox',
+    # the Fox's side of every game with a Fox (FvF and FvX), filtered by rank: build_dataset.py --fva
+    'FvA': 'fva',
 }

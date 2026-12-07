@@ -32,6 +32,7 @@ from fax.processing.preprocessor import Preprocessor
 
 # Fox's costumes, close to the matchup colours of the thesis figures: default (white jacket),
 # orange, lavender and green
+# (FvA, trained on FvF and FvX, wears FvF's)
 COSTUME_BY_MATCHUP = {'FvF': 0, 'FvX': 1, 'XvX': 2, 'XvF': 3}
 
 
@@ -407,9 +408,9 @@ def run_closed_loop_evaluation(
 
     # every agent wears the costume of its training matchup; the opponent gets another one
     # when they clash (an agent against itself) and when it is the CPU
-    p1_costume = COSTUME_BY_MATCHUP[matchup_from_run_type(cfg.eval.p1_type)]
+    p1_costume = COSTUME_BY_MATCHUP.get(matchup_from_run_type(cfg.eval.p1_type), 0)
     if p2_weights_path is not None:
-        p2_costume = COSTUME_BY_MATCHUP[matchup_from_run_type(cfg.eval.p2_type)]
+        p2_costume = COSTUME_BY_MATCHUP.get(matchup_from_run_type(cfg.eval.p2_type), 0)
     else:
         p2_costume = COSTUME_BY_MATCHUP['FvX']
     if p2_costume == p1_costume:
@@ -470,7 +471,7 @@ def run_closed_loop_evaluation(
 
 def matchup_from_run_type(run_type: str) -> str:
     """Extract the training matchup from a run type, e.g. '1k-XvF-ft' -> 'XvF'."""
-    match = re.fullmatch(r'[^-]+-([FX]v[FX])(-ft)?', run_type)
+    match = re.fullmatch(r'[^-]+-(FvA|[FX]v[FX])(-ft)?', run_type)
     assert match is not None, f"Run type '{run_type}' is not like <n-epochs>-<matchup>[-ft]"
     return match.group(1)
 

@@ -7,7 +7,9 @@ form where such a window is a single contiguous read:
 - `frames.bin`: one row-major structured array, a record per frame holding every column, the
   replays one after the other;
 - `frames.json`: the dtype of those records;
-- `episodes.npy`: where each replay starts in `frames.bin`, plus the total frame count at the end.
+- `episodes.npy`: where each replay starts in `frames.bin`, plus the total frame count at the end;
+- `egos.npy` (FvA sets only): per replay, which players the agent learns from, 1 for player 1, 2
+  for player 2, 3 for both.
 
 `load_frames` memory-maps a split; `FramesWriter` appends replays to one.
 """
@@ -25,6 +27,7 @@ import numpy as np
 FRAMES = 'frames.bin'
 DTYPE = 'frames.json'
 EPISODES = 'episodes.npy'
+EGOS = 'egos.npy'
 
 
 def load_frames(split_dir: Path) -> tuple[np.memmap, np.ndarray]:
@@ -35,6 +38,13 @@ def load_frames(split_dir: Path) -> tuple[np.memmap, np.ndarray]:
     offsets = np.load(split_dir / EPISODES)
     assert offsets[-1] == len(frames), f'{split_dir}: {FRAMES} and {EPISODES} disagree'
     return frames, offsets
+
+
+def load_egos(split_dir: Path) -> np.ndarray:
+    """Per replay of an FvA split, the players to learn from (see the module docstring)."""
+    egos = np.load(split_dir / EGOS)
+    assert len(egos) == len(np.load(split_dir / EPISODES)) - 1, f'{split_dir}: {EGOS} is off'
+    return egos
 
 
 class FramesWriter:

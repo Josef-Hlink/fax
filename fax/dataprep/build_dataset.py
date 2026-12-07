@@ -6,8 +6,12 @@ This script puts together the datasets the agents train on: per bucket (nofox, o
 a train and a val split of the requested sizes, copied out of the pools that slp_to_mds.py
 made, into flat arrays of frames (see frames.py). No replay is parsed here, so making another
 dataset is cheap.
+
+Besides the buckets there is FvA (`--fva <ranks>`): the Fox's side of every FvF and FvX game
+in which a Fox of those ranks plays, e.g. only Master Foxes.
 """
 
+import json
 import sys
 import tempfile
 from collections import defaultdict
@@ -21,7 +25,7 @@ from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
 from fax.dataprep.database import DataBase
-from fax.dataprep.frames import FramesWriter
+from fax.dataprep.frames import EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
 from fax.utils.schema import NP_TYPE_BY_COLUMN, UNUSED_COLUMNS
@@ -63,38 +67,112 @@ def build_dataset(
     Copy the picked replays from the pools into `mds_dir/<bucket>/<split>`, if `slim` without
     the columns that the agents don't use.
     """
-    columns = {
-        name: np.dtype(dtype)
-        for name, dtype in NP_TYPE_BY_COLUMN.items()
-        if not (slim and name in UNUSED_COLUMNS)
-    }
+    columns = _columns(slim)
     db = DataBase(db_path)
     db.create_replays_table()
     for bucket in buckets:
         splits = pick_replays(db, BUCKETS.index(bucket), n_train, n_val, seed)
-        # go through the pools part by part, as reading a part means unpacking its shards
-        wanted: Dict[str, List[tuple[int, str]]] = defaultdict(list)
-        for split, replays in splits.items():
-            for r in replays:
-                wanted[r['pool_part']].append((r['pool_pos'], split))
-        writers = {split: FramesWriter(mds_dir / bucket / split, columns) for split in splits}
-        for part in tqdm(sorted(wanted), desc=f'Building {bucket}'):
-            # unpack in a scratch directory, not in the pool
-            with tempfile.TemporaryDirectory(dir=mds_dir, prefix='fax-build-') as cache:
-                pool = StreamingDataset(
-                    remote=(mds_dir / POOL_DIR / part).as_posix(),
-                    local=cache,
-                    shuffle=False,
-                    batch_size=1,
-                )
-                for pos, split in sorted(wanted[part]):
-                    sample = pool[pos]
-                    writers[split].write({name: sample[name] for name in columns})
-                del pool
-        for split, writer in writers.items():
-            writer.finish()
-            logger.info(f'Wrote {len(splits[split])} replays to {mds_dir / bucket / split}')
+        _write_splits(mds_dir, bucket, splits, columns)
     db.close()
+
+
+FOX_CHARACTER = 2  # Slippi's character ID of Fox, as in the index
+
+
+def fox_egos(replay: Dict[str, Any], ranks: Sequence[str]) -> int:
+    """Which players of a replay are a Fox of one of `ranks`: 1 for player 1, 2 for player 2."""
+    return sum(
+        bit
+        for bit, player in ((1, 'p1'), (2, 'p2'))
+        if replay[f'{player}char'] == FOX_CHARACTER and replay[f'{player}rank'] in ranks
+    )
+
+
+def build_fva(
+    db_path: Path, mds_dir: Path, ranks: Sequence[str], n_val: int, seed: int, slim: bool = False
+) -> None:
+    """
+    Copy every FvF and FvX game with a Fox of one of `ranks` into `mds_dir/fva/<split>`, with
+    egos.npy naming those Foxes.
+
+    Replays keep the split the index remembers, so no game of a twofox or onefox val split ends
+    up in FvA train. The val split is topped up to `n_val` from the replays without one; all the
+    others go to train.
+    """
+    db = DataBase(db_path)
+    db.create_replays_table()
+    replays = []
+    for bucket in ('onefox', 'twofox'):
+        for r in db.replays_in_bucket(BUCKETS.index(bucket)):
+            egos = fox_egos(r, ranks)
+            if egos and r['pool_part'] not in (None, FAILED):
+                replays.append({**r, 'egos': egos})
+    replays.sort(key=lambda r: pick_order(r, seed))
+    val = [r for r in replays if r['split'] == 'val']
+    top_up = [r for r in replays if r['split'] is None][: max(0, n_val - len(val))]
+    db.set_split([r['file_name'] for r in top_up], 'val')
+    val += top_up
+    in_val = {r['file_name'] for r in val}
+    train = [r for r in replays if r['file_name'] not in in_val]
+    db.set_split([r['file_name'] for r in train if r['split'] is None], 'train')
+    db.close()
+    splits = {'train': train, 'val': val}
+    _write_splits(mds_dir, 'fva', splits, _columns(slim))
+    meta = {
+        'ranks': list(ranks),
+        'seed': seed,
+        'slim': slim,
+        **{f'n_{split}': len(rs) for split, rs in splits.items()},
+        **{
+            f'n_{split}_fox_sides': sum(bin(r['egos']).count('1') for r in rs)
+            for split, rs in splits.items()
+        },
+    }
+    (mds_dir / 'fva' / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
+    logger.info(f'FvA: {meta}')
+
+
+def _columns(slim: bool) -> Dict[str, np.dtype]:
+    return {
+        name: np.dtype(dtype)
+        for name, dtype in NP_TYPE_BY_COLUMN.items()
+        if not (slim and name in UNUSED_COLUMNS)
+    }
+
+
+def _write_splits(
+    mds_dir: Path,
+    name: str,
+    splits: Dict[str, List[Dict[str, Any]]],
+    columns: Dict[str, np.dtype],
+) -> None:
+    """Copy the replays of each split from the pools into `mds_dir/name/<split>`."""
+    # go through the pools part by part, as reading a part means unpacking its shards
+    wanted: Dict[str, List[tuple[int, str, int]]] = defaultdict(list)
+    for split, replays in splits.items():
+        for r in replays:
+            wanted[r['pool_part']].append((r['pool_pos'], split, r.get('egos', 0)))
+    writers = {split: FramesWriter(mds_dir / name / split, columns) for split in splits}
+    egos: Dict[str, List[int]] = defaultdict(list)
+    for part in tqdm(sorted(wanted), desc=f'Building {name}'):
+        # unpack in a scratch directory, not in the pool
+        with tempfile.TemporaryDirectory(dir=mds_dir, prefix='fax-build-') as cache:
+            pool = StreamingDataset(
+                remote=(mds_dir / POOL_DIR / part).as_posix(),
+                local=cache,
+                shuffle=False,
+                batch_size=1,
+            )
+            for pos, split, ego in sorted(wanted[part]):
+                sample = pool[pos]
+                writers[split].write({column: sample[column] for column in columns})
+                egos[split].append(ego)
+            del pool
+    for split, writer in writers.items():
+        writer.finish()
+        if any(egos[split]):
+            np.save(mds_dir / name / split / EGOS, np.array(egos[split], dtype=np.int8))
+        logger.info(f'Wrote {len(splits[split])} replays to {mds_dir / name / split}')
 
 
 if __name__ == '__main__':
@@ -108,6 +186,13 @@ if __name__ == '__main__':
         '--buckets', nargs='+', choices=BUCKETS, default=list(BUCKETS), help='Buckets to build.'
     )
     parser.add_argument(
+        '--fva',
+        nargs='+',
+        metavar='RANK',
+        help='Build the FvA set instead: every FvF and FvX game with a Fox of these ranks (e.g. '
+        'Master), all of it in train except --n-val-samples replays in val.',
+    )
+    parser.add_argument(
         '--slim',
         action='store_true',
         help='Leave out the columns the agents do not use (projectiles and ranks), 42%% smaller.',
@@ -116,11 +201,21 @@ if __name__ == '__main__':
     cfg = parse_args(args, __file__)
 
     mds_dir = cfg.paths.mds.expanduser().resolve()
-    for bucket in args.buckets:
+    for bucket in ['fva'] if args.fva else args.buckets:
         if (mds_dir / bucket).exists() and any((mds_dir / bucket).iterdir()):
             logger.error(f'{mds_dir / bucket} already has contents; please delete it first')
             sys.exit(1)
 
+    if args.fva:
+        build_fva(
+            cfg.paths.sql,
+            mds_dir,
+            ranks=args.fva,
+            n_val=cfg.training.n_val_samples,
+            seed=cfg.base.seed,
+            slim=args.slim,
+        )
+        sys.exit(0)
     build_dataset(
         cfg.paths.sql,
         mds_dir,
