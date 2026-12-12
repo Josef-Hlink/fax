@@ -9,9 +9,11 @@ to demonstrate how all components interact.
 """
 
 import json
+import os
 import random
 import shutil
 from pathlib import Path
+from typing import Any
 
 import attr
 import numpy as np
@@ -25,7 +27,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from fax.config import CFG, create_parser, model_cfg_path, parse_args
+from fax.config import CFG, cfg_from_dict, create_parser, model_cfg_path, parse_args
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.training.dataloader import get_dataloaders
@@ -33,8 +35,9 @@ from fax.utils.constants import MATCHUP_TO_BUCKET
 from fax.utils.writer import DummyWriter, WandbWriter
 
 
-def train(cfg: CFG) -> None:
-    logger.info('Starting training...')
+def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
+    """Train (and finetune) a model, or with `ckpt` resume the run that saved that checkpoint."""
+    logger.info('Starting training...' if ckpt is None else 'Resuming training...')
 
     # get dataloaders
     own_train_loader, own_val_loader = get_dataloaders(cfg, cfg.training.matchup)
@@ -48,66 +51,87 @@ def train(cfg: CFG) -> None:
         )
 
     # initialize trainer (seeds the RNGs, so the model has to be built after it)
-    trainer = Trainer(cfg)
+    trainer = Trainer(cfg, ckpt)
     model = trainer.model
     logger.info(f'Model has {sum(p.numel() for p in model.parameters()):,} parameters.')
+    # wandb steps are training steps, counted on through the finetuning epochs
+    steps_per_epoch = len(own_train_loader)
 
-    best_val_loss = float('inf')
-    for epoch in range(1, cfg.training.n_epochs + 1):
-        train_loss = trainer.train_epoch(own_train_loader, epoch, cfg.training.n_epochs)
-        own_val_loss = trainer.validate(own_val_loader)
-        if fvf_val_loader is own_val_loader:
-            fvf_val_loss = own_val_loss
-        else:
-            fvf_val_loss = trainer.validate(fvf_val_loader)
+    phase, start_epoch, best_val_loss = 'pretrain', 1, float('inf')
+    if ckpt is not None:
+        phase, start_epoch, best_val_loss = ckpt['phase'], ckpt['epoch'] + 1, ckpt['best_val_loss']
+        if phase == 'finetune':
+            trainer.start_finetune()
+        trainer.load_checkpoint(ckpt)
+        logger.info(f'Resumed {trainer.run_name} after {phase} epoch {ckpt["epoch"]}')
+        # the values logged right before the checkpoint, in case the run never sent them
+        step = (start_epoch - 1) * steps_per_epoch
+        if phase == 'finetune':
+            step += cfg.training.n_epochs * steps_per_epoch
+        trainer.writer.log(ckpt['last_logs'], step, commit=False)
 
-        logger.info(
-            f'Epoch {epoch}: tl = {train_loss:.4f}, '
-            + f'own vl = {own_val_loss:.4f}, '
-            + f'FvF vl = {fvf_val_loss:.4f}'
+    if phase == 'pretrain':
+        for epoch in range(start_epoch, cfg.training.n_epochs + 1):
+            train_loss = trainer.train_epoch(
+                own_train_loader, epoch, cfg.training.n_epochs, (epoch - 1) * steps_per_epoch
+            )
+            own_val_loss = trainer.validate(own_val_loader)
+            if fvf_val_loader is own_val_loader:
+                fvf_val_loss = own_val_loss
+            else:
+                fvf_val_loss = trainer.validate(fvf_val_loader)
+
+            logger.info(
+                f'Epoch {epoch}: tl = {train_loss:.4f}, '
+                + f'own vl = {own_val_loss:.4f}, '
+                + f'FvF vl = {fvf_val_loss:.4f}'
+            )
+            # logged with the first step of the next epoch, as wandb commits rows on train steps
+            logs = {'val/own_loss': own_val_loss, 'val/fvf_loss': fvf_val_loss}
+            trainer.writer.log(logs, epoch * steps_per_epoch, commit=False)
+
+            # save best model
+            if own_val_loss < best_val_loss:
+                best_val_loss = own_val_loss
+                trainer.save_weights(trainer.weights_path)
+                logger.info(f'Saved new best model with val loss = {best_val_loss:.4f}')
+            trainer.save_checkpoint('pretrain', epoch, best_val_loss, logs)
+
+        if cfg.training.n_finetune_epochs == 0:
+            logger.info('No finetuning epochs specified, skipping finetuning.')
+            trainer.writer.finish()
+            logger.info('Training complete.')
+            return
+
+        # finetuning phase
+        logger.info('Initial training regiment completed. Starting finetuning phase...')
+        # finetune the best checkpoint, not whatever the last epoch left us with
+        best_weights = trainer.weights_path / f'{trainer.run_name}.pth'
+        model.load_state_dict(torch.load(best_weights, map_location=trainer.device))
+        logger.info(f'Loaded best pretrained model (val loss = {best_val_loss:.4f})')
+        trainer.start_finetune()
+        start_epoch, best_val_loss = 1, float('inf')
+
+    first_ft_step = cfg.training.n_epochs * steps_per_epoch
+    for epoch in range(start_epoch, cfg.training.n_finetune_epochs + 1):
+        train_loss = trainer.train_epoch(
+            fvf_train_loader,
+            epoch,
+            cfg.training.n_finetune_epochs,
+            first_ft_step + (epoch - 1) * steps_per_epoch,
         )
-        trainer.writer.log({'val/own_loss': own_val_loss}, None, commit=False)
-        trainer.writer.log({'val/fvf_loss': fvf_val_loss}, None, commit=False)
-
-        # save best model
-        if own_val_loss < best_val_loss:
-            best_val_loss = own_val_loss
-            trainer.save_weights(trainer.weights_path)
-            logger.info(f'Saved new best model with val loss = {best_val_loss:.4f}')
-
-    if cfg.training.n_finetune_epochs == 0:
-        logger.info('No finetuning epochs specified, skipping finetuning.')
-        trainer.writer.finish()
-        logger.info('Training complete.')
-        return
-
-    # finetuning phase
-    logger.info('Initial training regiment completed. Starting finetuning phase...')
-    # finetune the best checkpoint, not whatever the last epoch left us with
-    best_weights = trainer.weights_path / f'{trainer.run_name}.pth'
-    model.load_state_dict(torch.load(best_weights, map_location=trainer.device))
-    logger.info(f'Loaded best pretrained model (val loss = {best_val_loss:.4f})')
-    trainer.optimizer = AdamW(
-        model.parameters(),
-        lr=cfg.optim.lr * cfg.training.finetune_lr_frac,
-        weight_decay=cfg.optim.wd,
-        betas=(cfg.optim.b1, cfg.optim.b2),
-    )
-    total_steps = cfg.training.n_finetune_epochs * cfg.training.n_samples // cfg.training.batch_size
-    trainer.scheduler = CosineAnnealingLR(trainer.optimizer, T_max=total_steps, eta_min=1e-6)
-    best_val_loss = float('inf')
-    for epoch in range(1, cfg.training.n_finetune_epochs + 1):
-        train_loss = trainer.train_epoch(fvf_train_loader, epoch, cfg.training.n_finetune_epochs)
         fvf_val_loss = trainer.validate(fvf_val_loader)
 
         logger.info(f'Finetune epoch {epoch}: tl = {train_loss:.4f}, fvf vl = {fvf_val_loss:.4f}')
-        trainer.writer.log({'val/fvf_loss': fvf_val_loss}, None, commit=False)
+        logs = {'val/fvf_loss': fvf_val_loss}
+        trainer.writer.log(logs, first_ft_step + epoch * steps_per_epoch, commit=False)
 
         # save best model
         if fvf_val_loss < best_val_loss:
             best_val_loss = fvf_val_loss
             trainer.save_weights(trainer.ft_weights_path)
             logger.info(f'Saved new best finetuned model with Val Loss = {best_val_loss:.4f}')
+        trainer.save_checkpoint('finetune', epoch, best_val_loss, logs)
 
     trainer.writer.finish()
     logger.info('Finetuning complete.')
@@ -115,23 +139,29 @@ def train(cfg: CFG) -> None:
 
 
 class Trainer(torch.nn.Module):
-    def __init__(self, cfg: CFG):
+    def __init__(self, cfg: CFG, ckpt: dict[str, Any] | None = None):
         super().__init__()
         self.cfg = cfg
 
-        self.run_name = f'{get_name()}-{random.randint(0, 1000):03d}'
+        if ckpt is None:
+            self.run_name = f'{get_name()}-{random.randint(0, 1000):03d}'
+        else:
+            self.run_name = ckpt['run_name']
         # run type is like '1k-FvF' or '100-FvX'
         run_type = '1k' if cfg.training.n_epochs == 1000 else str(cfg.training.n_epochs)
         run_type += f'-{cfg.training.matchup}'
         self.weights_path = cfg.paths.weights / run_type
         self.ft_weights_path = cfg.paths.weights / f'{run_type}-ft'
+        self.ckpt_path = self.weights_path / 'ckpt' / self.run_name
         self.weights_path.mkdir(parents=True, exist_ok=True)
         self.ft_weights_path.mkdir(parents=True, exist_ok=True)
+        self.ckpt_path.mkdir(parents=True, exist_ok=True)
 
         logger.info(f'Run name: {self.run_name}')
+        run_id = None if ckpt is None else ckpt['wandb_id']
         self.writer: WandbWriter | DummyWriter = DummyWriter(cfg, self.run_name)
         if cfg.base.wandb:
-            self.writer = WandbWriter(cfg, self.run_name)
+            self.writer = WandbWriter(cfg, self.run_name, run_id)
         # seed everything (only after picking the run name, which should stay unique per run);
         # this covers weight init and, through the main torch RNG, the dataloader workers
         random.seed(cfg.base.seed)
@@ -148,10 +178,66 @@ class Trainer(torch.nn.Module):
         total_steps = cfg.training.n_epochs * cfg.training.n_samples // cfg.training.batch_size
         self.scheduler = CosineAnnealingLR(self.optimizer, T_max=total_steps, eta_min=1e-6)
 
+    def start_finetune(self) -> None:
+        """Give the finetuning phase its own optimizer and schedule, at a fraction of the lr."""
+        cfg = self.cfg
+        self.optimizer = AdamW(
+            self.model.parameters(),
+            lr=cfg.optim.lr * cfg.training.finetune_lr_frac,
+            weight_decay=cfg.optim.wd,
+            betas=(cfg.optim.b1, cfg.optim.b2),
+        )
+        steps_per_epoch = cfg.training.n_samples // cfg.training.batch_size
+        total_steps = cfg.training.n_finetune_epochs * steps_per_epoch
+        self.scheduler = CosineAnnealingLR(self.optimizer, T_max=total_steps, eta_min=1e-6)
+
+    def save_checkpoint(
+        self, phase: str, epoch: int, best_val_loss: float, last_logs: dict[str, float]
+    ) -> None:
+        """
+        Save everything a run needs to continue after `epoch` of `phase`: model, optimizer,
+        schedule, the best val loss so far and the RNG states (they decide the next epoch's
+        samples). Keeps the last two checkpoints, in case the newest one is unreadable.
+        """
+        state = {
+            'version': CKPT_VERSION,
+            'run_name': self.run_name,
+            'wandb_id': self.writer.run_id,
+            'cfg': json.loads(json.dumps(self.cfg.to_dict(), default=str)),
+            'phase': phase,
+            'epoch': epoch,
+            'best_val_loss': best_val_loss,
+            'last_logs': last_logs,
+            'model': self.model.state_dict(),
+            'optimizer': self.optimizer.state_dict(),
+            'scheduler': self.scheduler.state_dict(),
+            'rng': {
+                'python': random.getstate(),
+                'numpy': np.random.get_state(),
+                'torch': torch.get_rng_state(),
+                'cuda': torch.cuda.get_rng_state_all() if self.device.type == 'cuda' else None,
+            },
+        }
+        atomic_save(state, self.ckpt_path / f'{phase}-{epoch:04d}.pt')
+        for old in list_checkpoints(self.ckpt_path)[:-2]:
+            old.unlink()
+
+    def load_checkpoint(self, ckpt: dict[str, Any]) -> None:
+        """Restore what save_checkpoint saved; the optimizer must be the one of the saved phase."""
+        self.model.load_state_dict(ckpt['model'])
+        self.optimizer.load_state_dict(ckpt['optimizer'])
+        self.scheduler.load_state_dict(ckpt['scheduler'])
+        rng = ckpt['rng']
+        random.setstate(rng['python'])
+        np.random.set_state(rng['numpy'])
+        torch.set_rng_state(rng['torch'])
+        if rng['cuda'] is not None and self.device.type == 'cuda':
+            torch.cuda.set_rng_state_all(rng['cuda'])
+
     def save_weights(self, directory: Path) -> None:
         """Save the model, together with its config and the stats its inputs are normalized with."""
         weights_path = directory / f'{self.run_name}.pth'
-        torch.save(self.model.state_dict(), weights_path)
+        atomic_save(self.model.state_dict(), weights_path)
         model_cfg_path(weights_path).write_text(json.dumps(attr.asdict(self.cfg.model), indent=2))
         bucket = MATCHUP_TO_BUCKET[self.cfg.training.matchup]
         shutil.copyfile(
@@ -159,19 +245,22 @@ class Trainer(torch.nn.Module):
             directory / f'{self.run_name}.stats.json',
         )
 
-    def train_epoch(self, train_loader: DataLoader, epoch: int, n_epochs: int) -> float:
+    def train_epoch(
+        self, train_loader: DataLoader, epoch: int, n_epochs: int, first_step: int
+    ) -> float:
         """Train the model on the provided dataloader for one epoch.
         Args:
             train_loader: DataLoader providing training batches.
             epoch: Current epoch number (1-indexed).
             n_epochs: Total number of epochs.
+            first_step: The (wandb) step number of the epoch's first batch.
         Returns:
             Average training loss over the epoch.
         """
         self.model.train()
         total_loss = 0.0
 
-        for batch in tqdm(train_loader, desc=f'epoch {epoch}/{n_epochs}'):
+        for i, batch in enumerate(tqdm(train_loader, desc=f'epoch {epoch}/{n_epochs}')):
             inputs = batch['inputs'].to(self.device)
             targets = batch['targets'].to(self.device)
 
@@ -186,7 +275,8 @@ class Trainer(torch.nn.Module):
             self.scheduler.step()
 
             total_loss += loss.item()
-            self.writer.log({'train/loss': loss.item(), 'train/lr': lr}, None, commit=True)
+            logs = {'train/loss': loss.item(), 'train/lr': lr}
+            self.writer.log(logs, first_step + i, commit=True)
 
         return total_loss / len(train_loader)
 
@@ -213,6 +303,54 @@ class Trainer(torch.nn.Module):
     @property
     def log_dir(self):
         return self.cfg.paths.logs
+
+
+# bump when the checkpoint layout changes
+CKPT_VERSION = 1
+
+
+def atomic_save(obj: Any, path: Path) -> None:
+    """torch.save `obj` so that `path` holds either the old file or the whole new one, even
+    after a crash or a power cut halfway through."""
+    tmp = path.with_name(path.name + '.tmp')
+    with open(tmp, 'wb') as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def list_checkpoints(directory: Path) -> list[Path]:
+    """A run's checkpoints, oldest first (pretraining epochs before finetuning ones)."""
+
+    def order(path: Path) -> tuple[bool, int]:
+        phase, epoch = path.stem.split('-')
+        return phase == 'finetune', int(epoch)
+
+    return sorted(directory.glob('*-[0-9][0-9][0-9][0-9].pt'), key=order)
+
+
+def load_checkpoint(path: Path) -> dict[str, Any]:
+    """Load a checkpoint file, or the newest readable one of a run's checkpoint directory."""
+    assert path.exists(), f'{path} does not exist'
+    paths = list_checkpoints(path)[::-1] if path.is_dir() else [path]
+    assert paths, f'No checkpoints in {path}'
+    for p in paths:
+        try:
+            # our own files, and they hold RNG states (numpy arrays among them)
+            ckpt = torch.load(p, map_location='cpu', weights_only=False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f'Could not read checkpoint {p}: {e}')
+            continue
+        assert ckpt['version'] == CKPT_VERSION, f'{p} has checkpoint version {ckpt["version"]}'
+        logger.info(f'Loaded checkpoint {p}')
+        return ckpt
+    raise RuntimeError(f'No readable checkpoint in {path}')
 
 
 def compute_loss(outputs: TensorDict, targets: TensorDict) -> torch.Tensor:
@@ -253,6 +391,19 @@ if __name__ == '__main__':
         'TRAINING': '*',  # NOTE: this exposes all exp args
     }
     parser = create_parser(exposed_args)
-    cfg = parse_args(parser.parse_args(), __file__)
+    parser.add_argument(
+        '--resume',
+        type=Path,
+        default=None,
+        help='Continue the run that saved this checkpoint, or the newest checkpoint in this '
+        + 'directory (<weights>/<run type>/ckpt/<run name>). The run keeps its own settings: '
+        + 'all other arguments are ignored.',
+    )
+    args = parser.parse_args()
+    cfg = parse_args(args, __file__)
+    ckpt = None
+    if args.resume is not None:
+        ckpt = load_checkpoint(args.resume)
+        cfg = cfg_from_dict(ckpt['cfg'])
     assert cfg.training.matchup is not None, 'Matchup must be specified.'
-    train(cfg)
+    train(cfg, ckpt)

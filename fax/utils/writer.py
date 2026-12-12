@@ -11,14 +11,27 @@ class WandbWriter:
 
     ### Args:
     `Config` cfg: full configuration of the experiment.
+    `str` run_id: id of an earlier run to continue (on resuming from a checkpoint).
     """
 
-    def __init__(self, cfg: CFG, run_name: str) -> None:
-        self.run = wandb.init(name=run_name, config=cfg.to_dict())
+    def __init__(self, cfg: CFG, run_name: str, run_id: Optional[str] = None) -> None:
+        if run_id is None:
+            self.run = wandb.init(name=run_name, config=cfg.to_dict())
+            self.first_step = 0
+        else:
+            self.run = wandb.init(id=run_id, resume='must', name=run_name, config=cfg.to_dict())
+            # the run already holds the steps below this one, logged before it stopped
+            self.first_step = self.run.step
         return
 
+    @property
+    def run_id(self) -> Optional[str]:
+        return self.run.id
+
     def log(self, data: Dict, step: Optional[int], commit=False) -> None:
-        """Log results to wandb."""
+        """Log results to wandb. A resumed run skips the steps it already holds."""
+        if step is not None and step < self.first_step:
+            return
         self.run.log(data, step=step, commit=commit)
         return
 
@@ -38,9 +51,13 @@ class WandbWriter:
 class DummyWriter:
     """Dummy writer that does nothing."""
 
-    def __init__(self, cfg: CFG, run_name: str) -> None:
-        _ = cfg, run_name
+    def __init__(self, cfg: CFG, run_name: str, run_id: Optional[str] = None) -> None:
+        _ = cfg, run_name, run_id
         return
+
+    @property
+    def run_id(self) -> Optional[str]:
+        return None
 
     def log(self, data: Dict, step: Optional[int], commit=False) -> None:
         _ = data, step, commit

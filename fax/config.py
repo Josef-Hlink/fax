@@ -221,6 +221,30 @@ def parse_args(args: Namespace, caller: str) -> CFG:
     return cfg
 
 
+def cfg_from_dict(d: dict) -> CFG:
+    """Rebuild a CFG from the output of CFG.to_dict(), with its paths possibly stored as strings."""
+
+    def build(cls: Type, values: dict):
+        kwargs = {}
+        for field in attr.fields(cls):
+            val = values[field.name]
+            if field.type is Path:
+                val = Path(val)
+            elif get_origin(field.type) is list and get_args(field.type)[0] == Path:
+                val = [Path(v) for v in val]
+            kwargs[field.name] = val
+        return cls(**kwargs)
+
+    return CFG(
+        paths=build(PathsCFG, d['paths']),
+        base=build(BaseCFG, d['base']),
+        training=build(TrainingCFG, d['training']),
+        model=build(ModelCFG, d['model']),
+        optim=build(OptimCFG, d['optim']),
+        eval=build(EvalCFG, d['eval']),
+    )
+
+
 def model_cfg_path(weights_path: Path) -> Path:
     """Where training saves the model config of the weights at `weights_path`."""
     return weights_path.with_suffix('.model.json')
