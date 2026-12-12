@@ -141,10 +141,11 @@ UNUSED_COLUMNS = frozenset(
 )
 
 # The columns the agents read (without the projectile inputs) in the narrowest dtype that holds
-# every value seen, for compact datasets (build_dataset.py --compact, compact.py): 163 bytes a
+# every value seen, for compact datasets (build_dataset.py --compact, compact.py): 127 bytes a
 # frame instead of 364 for a slim one. Integers shrink; floats stay float32, as float16 would
-# round positions, speeds and the sticks. Left out: frame, replay_uuid, ports, the ECB (zeros
-# and garbage in every replay), invulnerability_left (always 0), d-pad and start.
+# round positions and speeds, but the sticks and shoulders become codes (COMPACT_CODES). Left
+# out: frame, replay_uuid, ports, the ECB (zeros and garbage in every replay),
+# invulnerability_left (always 0), d-pad and start.
 _COMPACT_PLAYER = {
     'character': np.uint8,
     'action': np.int16,
@@ -165,17 +166,34 @@ _COMPACT_PLAYER = {
     'speed_y_self': np.float32,
     'speed_x_attack': np.float32,
     'speed_y_attack': np.float32,
-    'main_stick_x': np.float32,
-    'main_stick_y': np.float32,
-    'c_stick_x': np.float32,
-    'c_stick_y': np.float32,
-    'l_shoulder': np.float32,
-    'r_shoulder': np.float32,
+    'main_stick_x': np.uint8,
+    'main_stick_y': np.uint8,
+    'c_stick_x': np.uint8,
+    'c_stick_y': np.uint8,
+    'l_shoulder': np.uint8,
+    'r_shoulder': np.uint8,
     **{f'button_{b}': np.uint8 for b in ('a', 'b', 'x', 'y', 'z', 'l', 'r')},
 }
 COMPACT_TYPE_BY_COLUMN: dict[str, DTypeLike] = {
     'stage': np.uint8,
     **{f'{p}_{name}': dtype for p in ('p1', 'p2') for name, dtype in _COMPACT_PLAYER.items()},
+}
+
+# Melee reads a stick as k / 80 for an integer k in -80..80 (0 inside the deadzone, |k| <= 22),
+# which libmelee maps to [0, 1] as x / 2 + 0.5, and a shoulder as k / 140 for k in 0..140 (0 or
+# from 43), all in float32. A compact split stores each as a uint8 code into these tables of
+# every value the game can give, as they are: (k + 80) / 160 would miss 24 sticks by an ulp.
+_K = np.arange(-80, 81, dtype=np.float32)
+STICK_VALUES = _K / np.float32(80) / np.float32(2) + np.float32(0.5)
+SHOULDER_VALUES = np.arange(141, dtype=np.float32) / np.float32(140)
+COMPACT_CODES: dict[str, np.ndarray] = {
+    f'{p}_{name}': values
+    for p in ('p1', 'p2')
+    for names, values in (
+        (('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'), STICK_VALUES),
+        (('l_shoulder', 'r_shoulder'), SHOULDER_VALUES),
+    )
+    for name in names
 }
 
 # Create a mapping of column names to human-readable dtype strings.

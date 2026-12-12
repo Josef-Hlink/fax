@@ -3,15 +3,15 @@
 
 """
 Make a compact copy of a dataset split (see frames.py): only the columns the agents read, in the
-dtypes of COMPACT_TYPE_BY_COLUMN, 163 bytes a frame instead of 364 (slim) or more. Every value is
-checked to survive the narrowing; one that would not stops the copy, and nothing is written
-under the final names. Replay boundaries, egos and stats are copied as they are.
+dtypes of COMPACT_TYPE_BY_COLUMN, 127 bytes a frame instead of 364 (slim) or more, with the sticks
+and shoulders as codes (COMPACT_CODES). Every value is checked to survive the narrowing or to be
+one of its column's codes; one that is not stops the copy, and nothing is written under the
+final names. Replay boundaries, egos and stats are copied as they are.
 
     python fax/dataprep/compact.py data/mds/fva/val data/mds/fva-compact/val
 """
 
 import argparse
-import json
 import os
 import shutil
 import time
@@ -21,8 +21,8 @@ import numpy as np
 from loguru import logger
 from tqdm import tqdm
 
-from fax.dataprep.frames import DTYPE, EGOS, EPISODES, FRAMES, load_frames
-from fax.utils.schema import COMPACT_TYPE_BY_COLUMN
+from fax.dataprep.frames import EGOS, EPISODES, FRAMES, encode, load_frames, write_dtype
+from fax.utils.schema import COMPACT_CODES, COMPACT_TYPE_BY_COLUMN
 
 CHUNK = 1 << 22  # frames per chunk: ~1.5 GiB of a slim split in memory
 
@@ -42,6 +42,9 @@ def compact_split(src: Path, dst: Path) -> dict:
             chunk = np.asarray(frames[lo : lo + CHUNK])
             rows = np.empty(len(chunk), dtype=dtype)
             for name in names:
+                if name in COMPACT_CODES:
+                    rows[name] = encode(name, chunk[name], COMPACT_CODES[name])
+                    continue
                 rows[name] = chunk[name]
                 if dtype[name] != chunk.dtype[name]:
                     # compare in the wide dtype: a value that changed did not fit
@@ -54,7 +57,7 @@ def compact_split(src: Path, dst: Path) -> dict:
     for extra in (EGOS, 'stats.json'):
         if (src / extra).exists():
             shutil.copyfile(src / extra, dst / extra)
-    (dst / DTYPE).write_text(json.dumps({'dtype': dtype.descr}) + '\n')
+    write_dtype(dst, dtype, COMPACT_CODES)
     os.replace(tmp, dst / FRAMES)
     return {
         'split': str(src),

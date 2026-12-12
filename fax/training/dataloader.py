@@ -10,7 +10,7 @@ from tensordict import TensorDict
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from fax.config import CFG, create_parser, parse_args
-from fax.dataprep.frames import load_egos, load_frames, widen
+from fax.dataprep.frames import load_codes, load_egos, load_frames, widen
 from fax.processing.preprocessor import Preprocessor, convert_ndarray_to_tensordict
 from fax.utils.constants import MATCHUP_TO_BUCKET, Player
 
@@ -45,6 +45,7 @@ class FAXDataset(Dataset):
         self.both_perspectives = cfg.training.both_perspectives and split == 'train'
         self.frames, self.offsets = load_frames(split_dir(cfg, matchup, split))
         self.names = self.frames.dtype.names or ()
+        self.codes = load_codes(split_dir(cfg, matchup, split))
         if cfg.model.inputs == 'projectiles' and 'projectile0_type' not in self.names:
             raise ValueError(f'{split_dir(cfg, matchup, split)} is compact: no projectile columns')
         self.preprocessor = Preprocessor(cfg)
@@ -75,7 +76,9 @@ class FAXDataset(Dataset):
         start, end = int(self.offsets[idx]), int(self.offsets[idx + 1])
         start += rng.randint(0, end - start - self.window)
         rows = self.frames[start : start + self.window]
-        sample_td = convert_ndarray_to_tensordict({name: widen(rows[name]) for name in self.names})
+        sample_td = convert_ndarray_to_tensordict(
+            {name: widen(rows[name], self.codes.get(name)) for name in self.names}
+        )
 
         # determine ego player
         if self.matchup == 'FvF' or self.matchup == 'XvX':

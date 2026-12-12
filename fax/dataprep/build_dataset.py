@@ -28,7 +28,12 @@ from fax.dataprep.database import DataBase
 from fax.dataprep.frames import EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
-from fax.utils.schema import COMPACT_TYPE_BY_COLUMN, NP_TYPE_BY_COLUMN, UNUSED_COLUMNS
+from fax.utils.schema import (
+    COMPACT_CODES,
+    COMPACT_TYPE_BY_COLUMN,
+    NP_TYPE_BY_COLUMN,
+    UNUSED_COLUMNS,
+)
 
 
 def pick_replays(
@@ -73,7 +78,7 @@ def build_dataset(
     db.create_replays_table()
     for bucket in buckets:
         splits = pick_replays(db, BUCKETS.index(bucket), n_train, n_val, seed)
-        _write_splits(mds_dir, bucket, splits, columns)
+        _write_splits(mds_dir, bucket, splits, columns, COMPACT_CODES if compact else {})
     db.close()
 
 
@@ -124,7 +129,7 @@ def build_fva(
     db.set_split([r['file_name'] for r in train if r['split'] is None], 'train')
     db.close()
     splits = {'train': train, 'val': val}
-    _write_splits(mds_dir, 'fva', splits, _columns(slim, compact))
+    _write_splits(mds_dir, 'fva', splits, _columns(slim, compact), COMPACT_CODES if compact else {})
     meta = {
         'ranks': list(ranks),
         'seed': seed,
@@ -155,14 +160,18 @@ def _write_splits(
     name: str,
     splits: Dict[str, List[Dict[str, Any]]],
     columns: Dict[str, np.dtype],
+    codes: Dict[str, np.ndarray],
 ) -> None:
-    """Copy the replays of each split from the pools into `mds_dir/name/<split>`."""
+    """
+    Copy the replays of each split from the pools into `mds_dir/name/<split>`, the columns in
+    `codes` as codes into its values.
+    """
     # go through the pools part by part, as reading a part means unpacking its shards
     wanted: Dict[str, List[tuple[int, str, int]]] = defaultdict(list)
     for split, replays in splits.items():
         for r in replays:
             wanted[r['pool_part']].append((r['pool_pos'], split, r.get('egos', 0)))
-    writers = {split: FramesWriter(mds_dir / name / split, columns) for split in splits}
+    writers = {split: FramesWriter(mds_dir / name / split, columns, codes) for split in splits}
     egos: Dict[str, List[int]] = defaultdict(list)
     for part in tqdm(sorted(wanted), desc=f'Building {name}'):
         # unpack in a scratch directory, not in the pool
