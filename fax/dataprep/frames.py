@@ -171,17 +171,30 @@ class PackedFrames(Frames):
             zstd.decompress(self.data[self.bounds[b] : self.bounds[b + 1]]), np.uint8
         )
         assert len(raw) == m * self.dtype.itemsize, f'block {b} has {len(raw)} bytes'
-        return raw[self._gather(m)[lo:hi]].view(self.dtype).reshape(-1)
+        return raw[gather(self.dtype, m, lo, hi)].view(self.dtype).reshape(-1)
 
-    @functools.cache
-    def _gather(self, m: int) -> np.ndarray:
-        """Per record of a block of m frames and per byte of it, where that byte is in the block."""
-        starts, pos = [], 0
-        for name in self.names:
-            size = self.dtype[name].itemsize
-            starts += [pos + plane * m for plane in range(size)]
-            pos += size * m
-        return np.arange(m)[:, None] + np.array(starts)[None, :]
+
+def gather(
+    dtype: np.dtype, m: int, lo: int, hi: int, names: Optional[tuple[str, ...]] = None
+) -> np.ndarray:
+    """
+    For records lo..hi of a block of m frames packed with `dtype`, and per byte of their columns
+    `names` (all by default), where that byte is in the block: indexing the block's bytes with it
+    gives those records, as a dtype of just those columns.
+    """
+    return np.arange(lo, hi)[:, None] + _planes(dtype, names)[None, :] * m
+
+
+@functools.cache
+def _planes(dtype: np.dtype, names: Optional[tuple[str, ...]]) -> np.ndarray:
+    """Per byte of a record's columns `names`, which byte plane of the block holds it."""
+    planes, pos = [], 0
+    for name in dtype.names or ():
+        size = dtype[name].itemsize
+        if names is None or name in names:
+            planes += range(pos, pos + size)
+        pos += size
+    return np.array(planes, dtype=np.int64)
 
 
 def pack_block(rows: np.ndarray, level: int) -> bytes:
@@ -218,6 +231,67 @@ def unseen(column: np.ndarray, values: np.ndarray) -> np.ndarray:
     return new[np.sort(first)].view(np.float32)
 
 
+def fit(name: str, column: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """A column in a narrower `dtype`, which must hold every value as it is."""
+    narrow = column.astype(dtype)
+    if narrow.dtype != column.dtype and not np.array_equal(narrow, column):
+        raise ValueError(f'{name} does not fit in {narrow.dtype}')
+    return narrow
+
+
+class CodeTables:
+    """
+    The tables of a writer's columns stored as codes (see `encode`). A value not among them is
+    appended to its column's table if `extend` (and logged, and counted), as long as the table
+    stays within 256 values, and refused otherwise; it is never rounded. The tables grow in the
+    order the values are first written, so the same replays give the same codes.
+    """
+
+    def __init__(self, codes: Mapping[str, np.ndarray], extend: bool = True):
+        self.values = {name: np.array(values, np.float32) for name, values in codes.items()}
+        self.extend = extend
+        self.appended = dict.fromkeys(self.values, 0)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.values
+
+    def encode(self, name: str, column: np.ndarray, label: str = '') -> np.ndarray:
+        """The codes of a column; `label` names the replay when its table grows."""
+        try:
+            return encode(name, column, self.values[name])
+        except ValueError:
+            if not self.extend:
+                raise
+            self._grow(name, column, label)
+            return encode(name, column, self.values[name])
+
+    def _grow(self, name: str, column: np.ndarray, label: str) -> None:
+        """Append the values of `column` that its code table lacks."""
+        new = unseen(column, self.values[name])
+        if not len(new):
+            return
+        if len(self.values[name]) + len(new) > 256:
+            raise ValueError(
+                f'{name} would need {len(self.values[name]) + len(new)} codes ({label})'
+            )
+        for value in new:
+            logger.warning(
+                f'{name}: new code {len(self.values[name])} for {value!r} '
+                + f'(0x{value.view(np.uint32):08x}) in {label or "a replay"}'
+            )
+            self.values[name] = np.append(self.values[name], value)
+        self.appended[name] += len(new)
+
+    def meta(self) -> dict:
+        """What frames.json and pool.json keep of them: the tables, and how much each grew."""
+        if not self.values:
+            return {}
+        return {
+            'codes': {name: values.tolist() for name, values in self.values.items()},
+            'appended': self.appended,
+        }
+
+
 def load_egos(split_dir: Path) -> np.ndarray:
     """Per replay of an FvA split, the players to learn from (see the module docstring)."""
     egos = np.load(split_dir / EGOS)
@@ -230,10 +304,8 @@ class FramesWriter:
     Write replays into a split directory, one dict of equally long 1-D arrays per replay.
 
     The records take their columns in sorted order and their dtypes from the given columns; those
-    in `codes` are stored as codes into its values (see `encode`). A value not among them is
-    appended to its column's table if `extend` (and logged, and counted in `frames.json`), as long
-    as the table stays within 256 values, and refused otherwise; it is never rounded. The tables
-    grow in the order the values are first written, so the same replays give the same split.
+    in `codes` are stored as codes into its values (see `CodeTables`, which `extend` goes to; how
+    much each table grew is in `frames.json`).
 
     With a `block` size the split is packed (see the module docstring), its blocks compressed by
     `workers` processes if any, else flat. The frames go into a temporary file that only gets its
@@ -254,11 +326,7 @@ class FramesWriter:
         self.split_dir = split_dir
         self.dtype = np.dtype([(name, columns[name]) for name in sorted(columns)])
         self.names = list(self.dtype.names or ())
-        self.codes = {
-            name: np.array(codes[name], np.float32) for name in self.names if name in codes
-        }
-        self.extend = extend
-        self.appended = dict.fromkeys(self.codes, 0)
+        self.codes = CodeTables({name: codes[name] for name in self.names if name in codes}, extend)
         self.block, self.level = block, level
         self.path = split_dir / (PACKED if block else FRAMES)
         self.tmp = self.path.with_name(self.path.name + '.tmp')
@@ -279,18 +347,9 @@ class FramesWriter:
             column = replay[name]
             assert column.shape == (length,), f'{name} has shape {column.shape}, not ({length},)'
             if name in self.codes:
-                try:
-                    rows[name] = encode(name, column, self.codes[name])
-                except ValueError:
-                    if not self.extend:
-                        raise
-                    self._grow(name, column, label)
-                    rows[name] = encode(name, column, self.codes[name])
-                continue
-            rows[name] = column
-            # a compact dtype must hold every value as it is
-            if rows[name].dtype != column.dtype and not np.array_equal(rows[name], column):
-                raise ValueError(f'{name} does not fit in {rows[name].dtype}')
+                rows[name] = self.codes.encode(name, column, label)
+            else:
+                rows[name] = fit(name, column, self.dtype[name])
         self.offsets.append(self.offsets[-1] + length)
         if not self.block:
             rows.tofile(self.out)
@@ -300,23 +359,6 @@ class FramesWriter:
         for lo in range(0, n_full, self.block):
             self._pack(self.pending[lo : lo + self.block])
         self.pending = self.pending[n_full:]
-
-    def _grow(self, name: str, column: np.ndarray, label: str) -> None:
-        """Append the values of `column` that its code table lacks."""
-        new = unseen(column, self.codes[name])
-        if not len(new):
-            return
-        if len(self.codes[name]) + len(new) > 256:
-            raise ValueError(
-                f'{name} would need {len(self.codes[name]) + len(new)} codes ({label})'
-            )
-        for value in new:
-            logger.warning(
-                f'{name}: new code {len(self.codes[name])} for {value!r} '
-                + f'(0x{value.view(np.uint32):08x}) in {label or "a replay"}'
-            )
-            self.codes[name] = np.append(self.codes[name], value)
-        self.appended[name] += len(new)
 
     def _pack(self, rows: np.ndarray) -> None:
         if self.pool is None:
@@ -331,10 +373,7 @@ class FramesWriter:
         self.bounds.append(self.bounds[-1] + len(blob))
 
     def finish(self) -> None:
-        meta: dict = {'dtype': self.dtype.descr}
-        if self.codes:
-            meta['codes'] = {name: values.tolist() for name, values in self.codes.items()}
-            meta['appended'] = self.appended
+        meta: dict = {'dtype': self.dtype.descr} | self.codes.meta()
         if self.block:
             if len(self.pending):
                 self._pack(self.pending)

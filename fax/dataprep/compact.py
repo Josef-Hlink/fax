@@ -72,7 +72,7 @@ def compact_split(
         'src_bytes': (src / FRAMES).stat().st_size,
         'dst_bytes': (dst / PACKED).stat().st_size,
         'seconds': round(time.time() - start, 1),
-        'appended_codes': {name: n for name, n in out.appended.items() if n},
+        'appended_codes': {name: n for name, n in out.codes.appended.items() if n},
     }
 
 

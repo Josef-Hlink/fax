@@ -209,7 +209,7 @@ def _write_splits(
             np.save(mds_dir / name / split / EGOS, np.array(egos[split], dtype=np.int8))
         logger.info(f'Wrote {len(splits[split])} replays to {mds_dir / name / split}')
     return {
-        split: {column: n for column, n in writer.appended.items() if n}
+        split: {column: n for column, n in writer.codes.appended.items() if n}
         for split, writer in writers.items()
     }
 
