@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import functools
 import json
+import mmap
 import os
 from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -66,6 +67,25 @@ def load_frames(split_dir: Path) -> tuple[np.memmap, np.ndarray]:
     """Memory-map a flat split: its frames, and where each replay starts (plus the total)."""
     frames = FlatFrames(split_dir)
     return frames.rows, _offsets(split_dir, len(frames))
+
+
+def drop_cached(rows: np.memmap, start: int, stop: int) -> None:
+    """
+    Let the kernel forget records start..stop of a memory-mapped flat split: unmap their pages and
+    drop them from the page cache. Reading a big split once through goes past all of memory, so
+    without this it evicts everything else, the splits a training run keeps cached included.
+    """
+    lo = rows.offset + start * rows.itemsize
+    hi = rows.offset + stop * rows.itemsize
+    lo, hi = lo // mmap.PAGESIZE * mmap.PAGESIZE, hi // mmap.PAGESIZE * mmap.PAGESIZE
+    if hi <= lo:
+        return
+    rows._mmap.madvise(mmap.MADV_DONTNEED, lo, hi - lo)  # type: ignore[attr-defined]
+    fd = os.open(rows.filename, os.O_RDONLY)  # type: ignore[arg-type]
+    try:
+        os.posix_fadvise(fd, lo, hi - lo, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
 
 
 def open_split(split_dir: Path) -> tuple[Frames, np.ndarray]:

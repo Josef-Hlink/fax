@@ -21,8 +21,20 @@ import numpy as np
 from loguru import logger
 from tqdm import tqdm
 
-from fax.dataprep.frames import BLOCK, EGOS, FRAMES, LEVEL, PACKED, FramesWriter, load_frames
+from fax.dataprep.frames import (
+    BLOCK,
+    EGOS,
+    FRAMES,
+    LEVEL,
+    PACKED,
+    FramesWriter,
+    drop_cached,
+    load_frames,
+)
 from fax.utils.schema import COMPACT_CODES, COMPACT_TYPE_BY_COLUMN
+
+# how much of the source to read before dropping it from the page cache (see drop_cached)
+DROP_BYTES = 1 << 28
 
 
 def compact_split(
@@ -43,9 +55,13 @@ def compact_split(
         dst, COMPACT_TYPE_BY_COLUMN, COMPACT_CODES, block, level, workers, extend
     ) as out:
         bounds = zip(offsets[:-1], offsets[1:])
+        dropped = 0  # the source's pages before this frame are out of the page cache
         for i, (lo, hi) in enumerate(tqdm(bounds, total=len(offsets) - 1, desc=str(src))):
             rows = frames[lo:hi]
             out.write({name: rows[name] for name in names}, label=f'{src} replay {i}')
+            if (hi - dropped) * frames.itemsize >= DROP_BYTES or hi == len(frames):
+                drop_cached(frames, dropped, hi)
+                dropped = hi
     assert np.array_equal(out.offsets, offsets), 'the replays moved'
     for extra in (EGOS, 'stats.json'):
         if (src / extra).exists():
