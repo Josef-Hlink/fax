@@ -6,7 +6,9 @@ form where such a window is a single contiguous read:
 
 - `frames.bin`: one row-major structured array, a record per frame holding every column, the
   replays one after the other;
-- `frames.json`: the dtype of those records;
+- `frames.json`: the dtype of those records: every column of the pools in a full split, all but
+  the projectiles and ranks in a slim one, and in a compact one only what the agents read, in
+  narrower dtypes (see COMPACT_TYPE_BY_COLUMN);
 - `episodes.npy`: where each replay starts in `frames.bin`, plus the total frame count at the end;
 - `egos.npy` (FvA sets only): per replay, which players the agent learns from, 1 for player 1, 2
   for player 2, 3 for both.
@@ -28,6 +30,12 @@ FRAMES = 'frames.bin'
 DTYPE = 'frames.json'
 EPISODES = 'episodes.npy'
 EGOS = 'egos.npy'
+
+
+def widen(column: np.ndarray) -> np.ndarray:
+    """A column as int32 or float32, whatever dtype a compact split stores it in."""
+    dtype = np.float32 if column.dtype.kind == 'f' else np.int32
+    return column if column.dtype == dtype else column.astype(dtype)
 
 
 def load_frames(split_dir: Path) -> tuple[np.memmap, np.ndarray]:
@@ -72,6 +80,9 @@ class FramesWriter:
             column = replay[name]
             assert column.shape == (length,), f'{name} has shape {column.shape}, not ({length},)'
             rows[name] = column
+            # a compact dtype must hold every value as it is
+            if rows[name].dtype != column.dtype and not np.array_equal(rows[name], column):
+                raise ValueError(f'{name} does not fit in {rows[name].dtype}')
         rows.tofile(self.out)
         self.offsets.append(self.offsets[-1] + length)
 

@@ -140,6 +140,44 @@ UNUSED_COLUMNS = frozenset(
     + ['p1_rank', 'p2_rank']
 )
 
+# The columns the agents read (without the projectile inputs) in the narrowest dtype that holds
+# every value seen, for compact datasets (build_dataset.py --compact, compact.py): 163 bytes a
+# frame instead of 364 for a slim one. Integers shrink; floats stay float32, as float16 would
+# round positions, speeds and the sticks. Left out: frame, replay_uuid, ports, the ECB (zeros
+# and garbage in every replay), invulnerability_left (always 0), d-pad and start.
+_COMPACT_PLAYER = {
+    'character': np.uint8,
+    'action': np.int16,
+    'action_frame': np.int16,
+    'percent': np.float32,
+    'stock': np.int8,
+    'facing': np.uint8,
+    'invulnerable': np.uint8,
+    'jumps_left': np.int8,
+    'on_ground': np.uint8,
+    'shield_strength': np.float32,
+    'position_x': np.float32,
+    'position_y': np.float32,
+    'hitstun_left': np.int16,
+    'hitlag_left': np.int16,
+    'speed_air_x_self': np.float32,
+    'speed_ground_x_self': np.float32,
+    'speed_y_self': np.float32,
+    'speed_x_attack': np.float32,
+    'speed_y_attack': np.float32,
+    'main_stick_x': np.float32,
+    'main_stick_y': np.float32,
+    'c_stick_x': np.float32,
+    'c_stick_y': np.float32,
+    'l_shoulder': np.float32,
+    'r_shoulder': np.float32,
+    **{f'button_{b}': np.uint8 for b in ('a', 'b', 'x', 'y', 'z', 'l', 'r')},
+}
+COMPACT_TYPE_BY_COLUMN: dict[str, DTypeLike] = {
+    'stage': np.uint8,
+    **{f'{p}_{name}': dtype for p in ('p1', 'p2') for name, dtype in _COMPACT_PLAYER.items()},
+}
+
 # Create a mapping of column names to human-readable dtype strings.
 MDS_DTYPE_STR_BY_COLUMN = {
     name: f'ndarray:{np.dtype(dtype).name}' for name, dtype in NP_TYPE_BY_COLUMN.items()

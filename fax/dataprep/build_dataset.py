@@ -28,7 +28,7 @@ from fax.dataprep.database import DataBase
 from fax.dataprep.frames import EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
-from fax.utils.schema import NP_TYPE_BY_COLUMN, UNUSED_COLUMNS
+from fax.utils.schema import COMPACT_TYPE_BY_COLUMN, NP_TYPE_BY_COLUMN, UNUSED_COLUMNS
 
 
 def pick_replays(
@@ -62,12 +62,13 @@ def build_dataset(
     seed: int,
     buckets: Sequence[str] = BUCKETS,
     slim: bool = False,
+    compact: bool = False,
 ) -> None:
     """
     Copy the picked replays from the pools into `mds_dir/<bucket>/<split>`, if `slim` without
-    the columns that the agents don't use.
+    the columns that the agents don't use, if `compact` only those they read, in narrow dtypes.
     """
-    columns = _columns(slim)
+    columns = _columns(slim, compact)
     db = DataBase(db_path)
     db.create_replays_table()
     for bucket in buckets:
@@ -89,7 +90,13 @@ def fox_egos(replay: Dict[str, Any], ranks: Sequence[str]) -> int:
 
 
 def build_fva(
-    db_path: Path, mds_dir: Path, ranks: Sequence[str], n_val: int, seed: int, slim: bool = False
+    db_path: Path,
+    mds_dir: Path,
+    ranks: Sequence[str],
+    n_val: int,
+    seed: int,
+    slim: bool = False,
+    compact: bool = False,
 ) -> None:
     """
     Copy every FvF and FvX game with a Fox of one of `ranks` into `mds_dir/fva/<split>`, with
@@ -117,11 +124,12 @@ def build_fva(
     db.set_split([r['file_name'] for r in train if r['split'] is None], 'train')
     db.close()
     splits = {'train': train, 'val': val}
-    _write_splits(mds_dir, 'fva', splits, _columns(slim))
+    _write_splits(mds_dir, 'fva', splits, _columns(slim, compact))
     meta = {
         'ranks': list(ranks),
         'seed': seed,
         'slim': slim,
+        'compact': compact,
         **{f'n_{split}': len(rs) for split, rs in splits.items()},
         **{
             f'n_{split}_fox_sides': sum(bin(r['egos']).count('1') for r in rs)
@@ -132,7 +140,9 @@ def build_fva(
     logger.info(f'FvA: {meta}')
 
 
-def _columns(slim: bool) -> Dict[str, np.dtype]:
+def _columns(slim: bool, compact: bool = False) -> Dict[str, np.dtype]:
+    if compact:
+        return {name: np.dtype(dtype) for name, dtype in COMPACT_TYPE_BY_COLUMN.items()}
     return {
         name: np.dtype(dtype)
         for name, dtype in NP_TYPE_BY_COLUMN.items()
@@ -197,6 +207,12 @@ if __name__ == '__main__':
         action='store_true',
         help='Leave out the columns the agents do not use (projectiles and ranks), 42%% smaller.',
     )
+    parser.add_argument(
+        '--compact',
+        action='store_true',
+        help='Keep only the columns the agents read, in narrow dtypes: 55%% smaller than --slim. '
+        'Not for the projectile inputs.',
+    )
     args = parser.parse_args()
     cfg = parse_args(args, __file__)
 
@@ -214,6 +230,7 @@ if __name__ == '__main__':
             n_val=cfg.training.n_val_samples,
             seed=cfg.base.seed,
             slim=args.slim,
+            compact=args.compact,
         )
         sys.exit(0)
     build_dataset(
@@ -224,4 +241,5 @@ if __name__ == '__main__':
         seed=cfg.base.seed,
         buckets=args.buckets,
         slim=args.slim,
+        compact=args.compact,
     )

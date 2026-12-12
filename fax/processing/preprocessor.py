@@ -198,13 +198,13 @@ def convert_ndarray_to_tensordict(
     ndarrays_by_feature: dict[str, np.ndarray],
 ) -> TensorDict:
     """Convert a dict of ndarrays to a TensorDict."""
-    frames = ndarrays_by_feature['frame']
-    assert all(len(ndarray) == len(frames) for ndarray in ndarrays_by_feature.values())
+    length = len(next(iter(ndarrays_by_feature.values())))
+    assert all(len(ndarray) == length for ndarray in ndarrays_by_feature.values())
     tensor_slice_by_feature_name = {
         feature_name: torch.from_numpy(feature_L.copy())
         for feature_name, feature_L in ndarrays_by_feature.items()
     }
-    return TensorDict(tensor_slice_by_feature_name, batch_size=(len(frames),))
+    return TensorDict(tensor_slice_by_feature_name, batch_size=(length,))
 
 
 def preprocess_input_features(
