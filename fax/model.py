@@ -276,7 +276,6 @@ class _CausalSelfAttentionRelativePosition(nn.Module):
         self.c_attn = nn.Linear(self.n_embd, 3 * self.n_embd, bias=True)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=True)
         self.Er = nn.Parameter(torch.randn(self.block_size, self.hs))  # (L, hs)
-        self.attn_dropout = nn.Dropout(self.dropout)
         self.resid_dropout = nn.Dropout(self.dropout)
 
         self.bias: torch.Tensor
@@ -303,12 +302,12 @@ class _CausalSelfAttentionRelativePosition(nn.Module):
         QEr = q @ Er_t  # (B, H, L, L)
         Srel = skew(QEr)  # (B, H, L, L)
 
+        # softmax((q k^T + Srel) * scale) v, by the fused kernel: it takes Srel * scale, with the
+        # causal mask folded in, as an additive bias
         scale = 1.0 / math.sqrt(self.hs)
-        att = (q @ k.transpose(-2, -1) + Srel) * scale  # (B, H, L, L)
-        att = att.masked_fill(self.bias[:, :, :L, :L] == 0, float('-inf'))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_dropout(att)
-        y = att @ v  # (B, H, L, hs)
+        bias = (Srel * scale).masked_fill(self.bias[:, :, :L, :L] == 0, float('-inf'))
+        dropout = self.dropout if self.training else 0.0
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=dropout, scale=scale)
         y = y.transpose(1, 2).contiguous().view(B, L, D)
         y = self.resid_dropout(self.c_proj(y))
         return y
