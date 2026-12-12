@@ -6,6 +6,7 @@ Run closed loop evaluation of a model in the emulator.
 Largely copied from https://github.com/ericyuegu/hal
 """
 
+import json
 import random
 import re
 import time
@@ -408,9 +409,9 @@ def run_closed_loop_evaluation(
 
     # every agent wears the costume of its training matchup; the opponent gets another one
     # when they clash (an agent against itself) and when it is the CPU
-    p1_costume = COSTUME_BY_MATCHUP.get(matchup_from_run_type(cfg.eval.p1_type), 0)
+    p1_costume = COSTUME_BY_MATCHUP.get(agent_matchup(cfg.paths.weights / cfg.eval.p1_type), 0)
     if p2_weights_path is not None:
-        p2_costume = COSTUME_BY_MATCHUP.get(matchup_from_run_type(cfg.eval.p2_type), 0)
+        p2_costume = COSTUME_BY_MATCHUP.get(agent_matchup(cfg.paths.weights / cfg.eval.p2_type), 0)
     else:
         p2_costume = COSTUME_BY_MATCHUP['FvX']
     if p2_costume == p1_costume:
@@ -474,6 +475,36 @@ def matchup_from_run_type(run_type: str) -> str:
     match = re.fullmatch(r'[^-]+-(FvA|[FX]v[FX])(-ft)?', run_type)
     assert match is not None, f"Run type '{run_type}' is not like <n-epochs>-<matchup>[-ft]"
     return match.group(1)
+
+
+def agent_matchup(weights_dir: Path) -> str:
+    """
+    The training matchup of the agents in `weights_dir`: from run.json for a named run, from the
+    folder's name for an older run type like 1k-XvF-ft.
+    """
+    info = weights_dir / 'run.json'
+    if info.exists():
+        return json.loads(info.read_text())['matchup']
+    return matchup_from_run_type(weights_dir.name)
+
+
+def pick_weights(weights_dir: Path, run: str) -> tuple[Path, int]:
+    """
+    The weights `run` in `weights_dir`, and how many there are to choose from. Without `run`: a
+    named run's own agent (finetuned if it was finetuned), or one at random of an older run type.
+    """
+    candidates = sorted(weights_dir.glob('*.pth'))
+    assert candidates, f'No weights found in {weights_dir}'
+    if run:
+        path = weights_dir / f'{run}.pth'
+        assert path in candidates, f'{path} does not exist'
+    elif (weights_dir / 'run.json').exists():
+        finetuned = weights_dir / f'{weights_dir.name}-ft.pth'
+        path = finetuned if finetuned.exists() else weights_dir / f'{weights_dir.name}.pth'
+        assert path in candidates, f'{path} does not exist'
+    else:
+        path = random.choice(candidates)
+    return path, len(candidates)
 
 
 def pad_gamestate(inputs: TensorDict, like: TensorDict) -> TensorDict:
@@ -543,15 +574,10 @@ if __name__ == '__main__':
     parser = create_parser(exposed_args)
     cfg = parse_args(parser.parse_args(), __file__)
 
-    # use the requested run's weights, or else a random candidate from the specified run type
-    candidates = sorted((cfg.paths.weights / cfg.eval.p1_type).glob('*.pth'))
-    assert candidates, f'No weights found in {cfg.paths.weights / cfg.eval.p1_type}'
-    if cfg.eval.p1_run:
-        p1_weights_path = cfg.paths.weights / cfg.eval.p1_type / f'{cfg.eval.p1_run}.pth'
-        assert p1_weights_path in candidates, f'{p1_weights_path} does not exist'
-    else:
-        p1_weights_path = random.choice(candidates)
-    logger.info(f'Evaluating {p1_weights_path.name} (1 of {len(candidates)} candidates)')
+    p1_weights_path, n_candidates = pick_weights(
+        cfg.paths.weights / cfg.eval.p1_type, cfg.eval.p1_run
+    )
+    logger.info(f'Evaluating {p1_weights_path.name} (1 of {n_candidates} candidates)')
 
     # inputs have to be normalized with the stats the agent was trained with, which training
     # saves next to the weights; for older weights, fall back on the bucket of the matchup in
@@ -561,7 +587,7 @@ if __name__ == '__main__':
         logger.info(f'Normalizing inputs with {stats_path.name}')
     else:
         stats_path = None
-        matchup = matchup_from_run_type(cfg.eval.p1_type)
+        matchup = agent_matchup(cfg.paths.weights / cfg.eval.p1_type)
         cfg = attr.evolve(cfg, training=attr.evolve(cfg.training, matchup=matchup))
         logger.warning(f'No stats saved with these weights, using the {matchup} stats in the MDS')
 
@@ -574,16 +600,12 @@ if __name__ == '__main__':
     p2_weights_path: Path | None = None
     p2_stats_path: Path | None = None
     if cfg.eval.p2_type != 'cpu':
-        candidates = sorted((cfg.paths.weights / cfg.eval.p2_type).glob('*.pth'))
-        assert candidates, f'No weights found in {cfg.paths.weights / cfg.eval.p2_type}'
-        if cfg.eval.p2_run:
-            p2_weights_path = cfg.paths.weights / cfg.eval.p2_type / f'{cfg.eval.p2_run}.pth'
-            assert p2_weights_path in candidates, f'{p2_weights_path} does not exist'
-        else:
-            p2_weights_path = random.choice(candidates)
+        p2_weights_path, n_candidates = pick_weights(
+            cfg.paths.weights / cfg.eval.p2_type, cfg.eval.p2_run
+        )
         p2_stats_path = p2_weights_path.with_suffix('.stats.json')
         assert p2_stats_path.exists(), f'{p2_stats_path} does not exist'
-        logger.info(f'Player 2 is {p2_weights_path.name} (1 of {len(candidates)} candidates)')
+        logger.info(f'Player 2 is {p2_weights_path.name} (1 of {n_candidates} candidates)')
 
     # every loop will generate ~2x n_workers replays
     for i in range(cfg.eval.n_loops):

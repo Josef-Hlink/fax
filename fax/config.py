@@ -56,6 +56,7 @@ class TrainingCFG:
     finetune_lr_frac: float
     both_perspectives: bool
     n_replays: int
+    name: str
 
     def __attrs_post_init__(self):
         """Validate batch_size, n_samples, n_val_samples, and matchup."""
@@ -224,10 +225,12 @@ def parse_args(args: Namespace, caller: str) -> CFG:
 def cfg_from_dict(d: dict) -> CFG:
     """Rebuild a CFG from the output of CFG.to_dict(), with its paths possibly stored as strings."""
 
-    def build(cls: Type, values: dict):
+    def build(section: str, cls: Type, values: dict):
         kwargs = {}
         for field in attr.fields(cls):
-            val = values[field.name]
+            # a field added after the run started takes its default
+            default = DEFAULTS.get(section, {}).get(field.name.replace('_', '-'))
+            val = values.get(field.name, default)
             if field.type is Path:
                 val = Path(val)
             elif get_origin(field.type) is list and get_args(field.type)[0] == Path:
@@ -236,12 +239,12 @@ def cfg_from_dict(d: dict) -> CFG:
         return cls(**kwargs)
 
     return CFG(
-        paths=build(PathsCFG, d['paths']),
-        base=build(BaseCFG, d['base']),
-        training=build(TrainingCFG, d['training']),
-        model=build(ModelCFG, d['model']),
-        optim=build(OptimCFG, d['optim']),
-        eval=build(EvalCFG, d['eval']),
+        paths=build('PATHS', PathsCFG, d['paths']),
+        base=build('BASE', BaseCFG, d['base']),
+        training=build('TRAINING', TrainingCFG, d['training']),
+        model=build('MODEL', ModelCFG, d['model']),
+        optim=build('OPTIM', OptimCFG, d['optim']),
+        eval=build('EVAL', EvalCFG, d['eval']),
     )
 
 

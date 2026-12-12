@@ -11,6 +11,7 @@ to demonstrate how all components interact.
 import json
 import os
 import random
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from loguru import logger
-from randomname import get_name
 from tensordict import TensorDict
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -106,8 +106,7 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
         # finetuning phase
         logger.info('Initial training regiment completed. Starting finetuning phase...')
         # finetune the best checkpoint, not whatever the last epoch left us with
-        best_weights = trainer.weights_path / f'{trainer.run_name}.pth'
-        model.load_state_dict(torch.load(best_weights, map_location=trainer.device))
+        model.load_state_dict(torch.load(trainer.weights_path, map_location=trainer.device))
         logger.info(f'Loaded best pretrained model (val loss = {best_val_loss:.4f})')
         trainer.start_finetune()
         start_epoch, best_val_loss = 1, float('inf')
@@ -143,18 +142,13 @@ class Trainer(torch.nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        if ckpt is None:
-            self.run_name = f'{get_name()}-{random.randint(0, 1000):03d}'
-        else:
-            self.run_name = ckpt['run_name']
-        # run type is like '1k-FvF' or '100-FvX'
-        run_type = '1k' if cfg.training.n_epochs == 1000 else str(cfg.training.n_epochs)
-        run_type += f'-{cfg.training.matchup}'
-        self.weights_path = cfg.paths.weights / run_type
-        self.ft_weights_path = cfg.paths.weights / f'{run_type}-ft'
-        self.ckpt_path = self.weights_path / 'ckpt' / self.run_name
-        self.weights_path.mkdir(parents=True, exist_ok=True)
-        self.ft_weights_path.mkdir(parents=True, exist_ok=True)
+        self.run_name = cfg.training.name if ckpt is None else ckpt['run_name']
+        # everything of a run lives in one folder named after it: the best pretrained and
+        # finetuned weights (each with its model config and stats), run.json and checkpoints
+        self.run_path = cfg.paths.weights / self.run_name
+        self.weights_path = self.run_path / f'{self.run_name}.pth'
+        self.ft_weights_path = self.run_path / f'{self.run_name}-ft.pth'
+        self.ckpt_path = self.run_path / 'ckpt'
         self.ckpt_path.mkdir(parents=True, exist_ok=True)
 
         logger.info(f'Run name: {self.run_name}')
@@ -162,6 +156,7 @@ class Trainer(torch.nn.Module):
         self.writer: WandbWriter | DummyWriter = DummyWriter(cfg, self.run_name)
         if cfg.base.wandb:
             self.writer = WandbWriter(cfg, self.run_name, run_id)
+        write_run_info(self.run_path, cfg, self.run_name, self.writer)
         # seed everything (only after picking the run name, which should stay unique per run);
         # this covers weight init and, through the main torch RNG, the dataloader workers
         random.seed(cfg.base.seed)
@@ -234,15 +229,14 @@ class Trainer(torch.nn.Module):
         if rng['cuda'] is not None and self.device.type == 'cuda':
             torch.cuda.set_rng_state_all(rng['cuda'])
 
-    def save_weights(self, directory: Path) -> None:
+    def save_weights(self, weights_path: Path) -> None:
         """Save the model, together with its config and the stats its inputs are normalized with."""
-        weights_path = directory / f'{self.run_name}.pth'
         atomic_save(self.model.state_dict(), weights_path)
         model_cfg_path(weights_path).write_text(json.dumps(attr.asdict(self.cfg.model), indent=2))
         bucket = MATCHUP_TO_BUCKET[self.cfg.training.matchup]
         shutil.copyfile(
             self.cfg.paths.mds / bucket / 'train' / 'stats.json',
-            directory / f'{self.run_name}.stats.json',
+            weights_path.with_suffix('.stats.json'),
         )
 
     def train_epoch(
@@ -353,6 +347,33 @@ def load_checkpoint(path: Path) -> dict[str, Any]:
     raise RuntimeError(f'No readable checkpoint in {path}')
 
 
+RUN_NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')
+
+
+def check_run_name(name: str, weights: Path) -> None:
+    """A new run's name must be a lowercase slug that no earlier run in `weights` has taken."""
+    assert name, 'Name the run with --name: a few words saying what it tests, e.g. masterfox-2k'
+    assert RUN_NAME.fullmatch(name), f"'{name}' is not lowercase letters and digits joined by '-'"
+    assert not name.endswith('-ft'), f"'{name}' ends in -ft, which marks a run's finetuned weights"
+    taken = weights / name
+    assert not taken.exists(), f'{taken} exists: pick another name, or continue it with --resume'
+
+
+def write_run_info(run_path: Path, cfg: CFG, name: str, writer: WandbWriter | DummyWriter) -> None:
+    """
+    Write run.json to the run's folder: its name, matchup (eval dresses the agent by it), wandb
+    run and full config, so the weights on disk and the wandb run can each be found from the other.
+    """
+    info = {
+        'name': name,
+        'matchup': cfg.training.matchup,
+        'wandb_project': writer.project,
+        'wandb_id': writer.run_id,
+        'cfg': cfg.to_dict(),
+    }
+    (run_path / 'run.json').write_text(json.dumps(info, indent=2, default=str))
+
+
 def compute_loss(outputs: TensorDict, targets: TensorDict) -> torch.Tensor:
     """
     Compute loss for each controller head.
@@ -395,15 +416,19 @@ if __name__ == '__main__':
         '--resume',
         type=Path,
         default=None,
-        help='Continue the run that saved this checkpoint, or the newest checkpoint in this '
-        + 'directory (<weights>/<run type>/ckpt/<run name>). The run keeps its own settings: '
-        + 'all other arguments are ignored.',
+        help='Continue a run: give its name, its checkpoint directory (<weights>/<name>/ckpt) '
+        + 'or one checkpoint file. The run keeps its own settings: other arguments are ignored.',
     )
     args = parser.parse_args()
     cfg = parse_args(args, __file__)
     ckpt = None
     if args.resume is not None:
-        ckpt = load_checkpoint(args.resume)
+        resume = args.resume
+        if not resume.exists() and len(resume.parts) == 1:
+            resume = cfg.paths.weights / resume / 'ckpt'
+        ckpt = load_checkpoint(resume)
         cfg = cfg_from_dict(ckpt['cfg'])
+    else:
+        check_run_name(cfg.training.name, cfg.paths.weights)
     assert cfg.training.matchup is not None, 'Matchup must be specified.'
     train(cfg, ckpt)

@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 
+import os
 from typing import Dict, Optional
 
 import wandb
 from fax.config import CFG
+
+# every run goes to one project, whatever the directory it starts from (WANDB_PROJECT overrides it)
+PROJECT = os.environ.get('WANDB_PROJECT', 'fax26')
 
 
 class WandbWriter:
@@ -16,10 +20,12 @@ class WandbWriter:
 
     def __init__(self, cfg: CFG, run_name: str, run_id: Optional[str] = None) -> None:
         if run_id is None:
-            self.run = wandb.init(name=run_name, config=cfg.to_dict())
+            self.run = wandb.init(project=PROJECT, name=run_name, config=cfg.to_dict())
             self.first_step = 0
         else:
-            self.run = wandb.init(id=run_id, resume='must', name=run_name, config=cfg.to_dict())
+            self.run = wandb.init(
+                project=PROJECT, id=run_id, resume='must', name=run_name, config=cfg.to_dict()
+            )
             # the run already holds the steps below this one, logged before it stopped
             self.first_step = self.run.step
         return
@@ -27,6 +33,10 @@ class WandbWriter:
     @property
     def run_id(self) -> Optional[str]:
         return self.run.id
+
+    @property
+    def project(self) -> Optional[str]:
+        return self.run.project
 
     def log(self, data: Dict, step: Optional[int], commit=False) -> None:
         """Log results to wandb. A resumed run skips the steps it already holds."""
@@ -57,6 +67,10 @@ class DummyWriter:
 
     @property
     def run_id(self) -> Optional[str]:
+        return None
+
+    @property
+    def project(self) -> Optional[str]:
         return None
 
     def log(self, data: Dict, step: Optional[int], commit=False) -> None:
