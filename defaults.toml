@@ -39,6 +39,8 @@ finetune-lr-frac = 0.5
 both-perspectives = false
 n-replays = 0
 name = ""
+precision = "bf16"
+compile = true
 [EVAL]
 p1-type = "1k-FvF-ft"
 p1-run = ""

@@ -14,11 +14,12 @@ import random
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import attr
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
 from tensordict import TensorDict
@@ -167,9 +168,21 @@ class Trainer(torch.nn.Module):
         self.device = torch.device('cuda' if cfg.base.n_gpus > 0 else 'cpu')
         self.model.to(self.device)
         self.to(self.device)
+        cuda = self.device.type == 'cuda'
+        # bf16: the forward pass in bfloat16 where it is safe (autocast keeps softmax, norms and
+        # the loss in float32), about 2x faster on the 3090; tf32: float32 with TF32 matmuls
+        self.amp_dtype = torch.bfloat16 if cuda and cfg.training.precision == 'bf16' else None
+        torch.backends.cuda.matmul.allow_tf32 = cfg.training.precision != 'fp32'
+        torch.backends.cudnn.allow_tf32 = cfg.training.precision != 'fp32'
+        if cuda and cfg.training.compile:
+            # in place, so the weights keep their names in state_dict
+            for block in cast(nn.ModuleList, self.model.transformer['h']):
+                block.compile()
 
         lr, wd, b1, b2 = map(lambda x: getattr(cfg.optim, x), ['lr', 'wd', 'b1', 'b2'])
-        self.optimizer = AdamW(self.model.parameters(), lr=lr, weight_decay=wd, betas=(b1, b2))
+        self.optimizer = AdamW(
+            self.model.parameters(), lr=lr, weight_decay=wd, betas=(b1, b2), fused=cuda
+        )
         total_steps = cfg.training.n_epochs * cfg.training.n_samples // cfg.training.batch_size
         self.scheduler = CosineAnnealingLR(self.optimizer, T_max=total_steps, eta_min=1e-6)
 
@@ -181,6 +194,7 @@ class Trainer(torch.nn.Module):
             lr=cfg.optim.lr * cfg.training.finetune_lr_frac,
             weight_decay=cfg.optim.wd,
             betas=(cfg.optim.b1, cfg.optim.b2),
+            fused=self.device.type == 'cuda',
         )
         steps_per_epoch = cfg.training.n_samples // cfg.training.batch_size
         total_steps = cfg.training.n_finetune_epochs * steps_per_epoch
@@ -255,12 +269,13 @@ class Trainer(torch.nn.Module):
         total_loss = 0.0
 
         for i, batch in enumerate(tqdm(train_loader, desc=f'epoch {epoch}/{n_epochs}')):
-            inputs = batch['inputs'].to(self.device)
-            targets = batch['targets'].to(self.device)
+            inputs = batch['inputs'].to(self.device, non_blocking=True)
+            targets = batch['targets'].to(self.device, non_blocking=True)
 
-            self.optimizer.zero_grad()
-            outputs = self.model(inputs, targets)
-            loss = compute_loss(outputs, targets)
+            self.optimizer.zero_grad(set_to_none=True)
+            with self.autocast():
+                outputs = self.model(inputs, targets)
+                loss = compute_loss(outputs, targets)
             loss.backward()
             self.optimizer.step()
             # the learning rate this step was taken with (logging it after the commit, as before,
@@ -286,13 +301,22 @@ class Trainer(torch.nn.Module):
 
         with torch.no_grad():
             for batch in tqdm(val_loader, desc=f'validating'):
-                inputs = batch['inputs'].to(self.device)
-                targets = batch['targets'].to(self.device)
-                outputs = self.model(inputs, targets)
-                loss = compute_loss(outputs, targets)
+                inputs = batch['inputs'].to(self.device, non_blocking=True)
+                targets = batch['targets'].to(self.device, non_blocking=True)
+                with self.autocast():
+                    outputs = self.model(inputs, targets)
+                    loss = compute_loss(outputs, targets)
                 total_loss += loss.item()
 
         return total_loss / len(val_loader)
+
+    def autocast(self) -> torch.autocast:
+        """The precision of the forward pass: bf16 autocast, or nothing (float32 / TF32)."""
+        return torch.autocast(
+            self.device.type,
+            dtype=self.amp_dtype or torch.bfloat16,
+            enabled=self.amp_dtype is not None,
+        )
 
     @property
     def log_dir(self):
