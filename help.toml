@@ -46,6 +46,7 @@ both-perspectives = "If true, train on both players of games in the symmetric bu
 name = "The run's name, picked by hand: lowercase letters, digits and dashes, saying what the run tests (e.g. masterfox-2k). It names the wandb run and the folder <weights>/<name> that holds its weights, finetuned weights (<name>-ft.pth) and checkpoints. Required to train."
 precision = "Numbers in training's forward pass: bf16 (bfloat16 autocast; softmax, norms and the loss stay float32; ~2x faster on the 3090; with --compile an epoch of masterfox-2k takes 25.6 s instead of 68), tf32 (float32 with TF32 matmuls) or fp32 (strict float32, as every run before 12 Dec 2026)."
 compile = "If true, compile the transformer blocks with torch.compile (GPU only): ~25% faster steps, for a few seconds of compiling at the start (up to a minute with a cold cache)."
+val-every = "Validate (and keep the best weights) every this many epochs, and after the last one of each phase. Validation is ~11% of an epoch; for runs of thousands of epochs, 5 or 10 lose little. Every validation draws the same samples, in every run."
 [EVAL]
 p1-type = "Player 1's folder in the weights directory: a run's name (e.g. masterfox-2k), or an older run type like 1k-FvF-ft (a finetuned agent after 1k epochs of training on FvF data)."
 p1-run = "The weights in that folder to evaluate (the .pth file's name without extension), e.g. <name> for a run's pretrained agent when it also has <name>-ft. Leave empty for a named run's own agent (finetuned if it was finetuned), or a random one of an older run type's runs."

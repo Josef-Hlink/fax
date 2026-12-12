@@ -59,6 +59,7 @@ class TrainingCFG:
     name: str
     precision: str
     compile: bool
+    val_every: int
 
     def __attrs_post_init__(self):
         """Validate batch_size, n_samples, n_val_samples, and matchup."""
@@ -70,6 +71,8 @@ class TrainingCFG:
         if self.n_val_samples & (self.n_val_samples - 1) != 0:
             raise ValueError(f'n_val_samples must be a power of 2, got {self.n_val_samples}')
         # matchup checks
+        if self.val_every < 1:
+            raise ValueError(f'val_every must be at least 1, got {self.val_every}')
         if self.precision not in ('bf16', 'tf32', 'fp32'):
             raise ValueError(f'precision must be bf16, tf32 or fp32, got {self.precision}')
         allowed_matchups = ['FvF', 'FvX', 'XvF', 'XvX', 'FvA']

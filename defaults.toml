@@ -42,6 +42,7 @@ n-replays = 0
 name = ""
 precision = "bf16"
 compile = true
+val-every = 1
 [EVAL]
 p1-type = "1k-FvF-ft"
 p1-run = ""

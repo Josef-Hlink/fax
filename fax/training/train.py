@@ -77,6 +77,10 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
             train_loss = trainer.train_epoch(
                 own_train_loader, epoch, cfg.training.n_epochs, (epoch - 1) * steps_per_epoch
             )
+            if not validates(epoch, cfg.training.n_epochs, cfg.training.val_every):
+                logger.info(f'Epoch {epoch}: tl = {train_loss:.4f}')
+                trainer.save_checkpoint('pretrain', epoch, best_val_loss, {})
+                continue
             own_val_loss = trainer.validate(own_val_loader)
             if fvf_val_loader is own_val_loader:
                 fvf_val_loss = own_val_loss
@@ -123,6 +127,10 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
             cfg.training.n_finetune_epochs,
             first_ft_step + (epoch - 1) * steps_per_epoch,
         )
+        if not validates(epoch, cfg.training.n_finetune_epochs, cfg.training.val_every):
+            logger.info(f'Finetune epoch {epoch}: tl = {train_loss:.4f}')
+            trainer.save_checkpoint('finetune', epoch, best_val_loss, {})
+            continue
         fvf_val_loss = trainer.validate(fvf_val_loader)
 
         logger.info(f'Finetune epoch {epoch}: tl = {train_loss:.4f}, fvf vl = {fvf_val_loss:.4f}')
@@ -328,6 +336,12 @@ class Trainer(torch.nn.Module):
 
 # bump when the checkpoint layout changes
 CKPT_VERSION = 1
+
+
+def validates(epoch: int, n_epochs: int, val_every: int) -> bool:
+    """Whether a phase validates (and so may save its best weights) after `epoch`: every
+    `val_every` epochs, and after its last."""
+    return epoch % val_every == 0 or epoch == n_epochs
 
 
 def sampler(loader: DataLoader | None) -> EpochSampler:
