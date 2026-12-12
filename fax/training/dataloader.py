@@ -10,7 +10,7 @@ from tensordict import TensorDict
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from fax.config import CFG, create_parser, parse_args
-from fax.dataprep.frames import load_codes, load_egos, load_frames, widen
+from fax.dataprep.frames import load_egos, open_split, widen
 from fax.processing.preprocessor import Preprocessor, convert_ndarray_to_tensordict
 from fax.utils.constants import MATCHUP_TO_BUCKET, Player
 
@@ -29,7 +29,7 @@ class FAXDataset(Dataset):
     Each item is a replay of the split. Getting one:
     1. Randomly picks a window of trajectory_sampling_len frames in it, as
        Preprocessor.sample_from_episode does, and reads only that window: a contiguous slice of
-       the memory-mapped frames
+       the memory-mapped frames, or of the blocks it touches in a packed split
     2. Converts it to a TensorDict
     3. Picks the ego player
     4. Applies preprocessing (normalization, feature engineering)
@@ -43,9 +43,8 @@ class FAXDataset(Dataset):
         self.matchup = matchup
         # validation always looks through player 1, so its loss stays comparable between runs
         self.both_perspectives = cfg.training.both_perspectives and split == 'train'
-        self.frames, self.offsets = load_frames(split_dir(cfg, matchup, split))
-        self.names = self.frames.dtype.names or ()
-        self.codes = load_codes(split_dir(cfg, matchup, split))
+        self.frames, self.offsets = open_split(split_dir(cfg, matchup, split))
+        self.names = self.frames.names
         if cfg.model.inputs == 'projectiles' and 'projectile0_type' not in self.names:
             raise ValueError(f'{split_dir(cfg, matchup, split)} is compact: no projectile columns')
         self.preprocessor = Preprocessor(cfg)
@@ -75,9 +74,9 @@ class FAXDataset(Dataset):
         # read a random window of the replay
         start, end = int(self.offsets[idx]), int(self.offsets[idx + 1])
         start += rng.randint(0, end - start - self.window)
-        rows = self.frames[start : start + self.window]
+        rows = self.frames.read(start, self.window)
         sample_td = convert_ndarray_to_tensordict(
-            {name: widen(rows[name], self.codes.get(name)) for name in self.names}
+            {name: widen(rows[name], self.frames.codes.get(name)) for name in self.names}
         )
 
         # determine ego player

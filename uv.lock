@@ -701,6 +701,7 @@ dependencies = [
     { name = "tensordict" },
     { name = "torch" },
     { name = "wandb" },
+    { name = "zstd" },
 ]
 
 [package.optional-dependencies]
@@ -726,6 +727,7 @@ requires-dist = [
     { name = "tensordict", specifier = ">=0.8.2" },
     { name = "torch", specifier = ">=2.0.1" },
     { name = "wandb", specifier = ">=0.19.11" },
+    { name = "zstd", specifier = ">=1.5.7.2" },
 ]
 provides-extras = ["peppi"]
 

@@ -142,10 +142,10 @@ UNUSED_COLUMNS = frozenset(
 
 # The columns the agents read (without the projectile inputs) in the narrowest dtype that holds
 # every value seen, for compact datasets (build_dataset.py --compact, compact.py): 127 bytes a
-# frame instead of 364 for a slim one. Integers shrink; floats stay float32, as float16 would
-# round positions and speeds, but the sticks and shoulders become codes (COMPACT_CODES). Left
-# out: frame, replay_uuid, ports, the ECB (zeros and garbage in every replay),
-# invulnerability_left (always 0), d-pad and start.
+# frame instead of 364 for a slim one, and about 17 once packed (frames.py). Integers shrink;
+# floats stay float32, as float16 would round positions and speeds, but the sticks and shoulders
+# become codes (COMPACT_CODES). Left out: frame, replay_uuid, ports, the ECB (zeros and garbage
+# in every replay), invulnerability_left (always 0), d-pad and start.
 _COMPACT_PLAYER = {
     'character': np.uint8,
     'action': np.int16,

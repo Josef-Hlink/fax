@@ -1,37 +1,53 @@
 """
-The on-disk format of the datasets the agents train on: per split, one flat array of frames.
+The on-disk format of the datasets the agents train on: per split, one array of frames.
 
 Training samples a window of a few hundred frames from a random replay, so a split is stored in a
-form where such a window is a single contiguous read:
+form where such a window is one short read. A full or slim split is flat, a compact one packed:
 
-- `frames.bin`: one row-major structured array, a record per frame holding every column, the
-  replays one after the other;
+- `frames.bin` (flat): one row-major structured array, a record per frame holding every column,
+  the replays one after the other;
+- `frames.zst` (packed): the same records in blocks of a fixed number of frames over the whole
+  split (the last one shorter), each block one zstd frame of its columns one after the other, and
+  each column wider than a byte as its byte planes: all first bytes, then all second ones, ...
+  Byte planes of slowly changing numbers compress far better than records do;
+- `blocks.npy` (packed): where each block starts in `frames.zst`, plus its size at the end;
 - `frames.json`: the dtype of those records: every column of the pools in a full split, all but
   the projectiles and ranks in a slim one, and in a compact one only what the agents read, in
   narrower dtypes (see COMPACT_TYPE_BY_COLUMN); for a column stored as codes, under `codes`, the
-  float32 values they stand for (see COMPACT_CODES);
-- `episodes.npy`: where each replay starts in `frames.bin`, plus the total frame count at the end;
+  float32 values they stand for (see COMPACT_CODES); for a packed split its `layout`, `block`
+  size, zstd `level` and number of `frames`;
+- `episodes.npy`: where each replay starts in the frames, plus the total frame count at the end;
 - `egos.npy` (FvA sets only): per replay, which players the agent learns from, 1 for player 1, 2
   for player 2, 3 for both.
 
-`load_frames` memory-maps a split and `load_codes` gives its code tables; `FramesWriter` appends
-replays to one.
+`open_split` opens a split of either layout for reading windows, `load_frames` memory-maps a flat
+one, and `FramesWriter` appends replays to one.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
 from types import TracebackType
 from typing import Mapping, Optional
 
 import numpy as np
+import zstd
 
 FRAMES = 'frames.bin'
+PACKED = 'frames.zst'
+BLOCKS = 'blocks.npy'
 DTYPE = 'frames.json'
 EPISODES = 'episodes.npy'
 EGOS = 'egos.npy'
+
+# A packed split's frames per block, and its zstd level
+BLOCK = 4096
+LEVEL = 9
 
 
 def widen(column: np.ndarray, values: Optional[np.ndarray] = None) -> np.ndarray:
@@ -46,19 +62,115 @@ def widen(column: np.ndarray, values: Optional[np.ndarray] = None) -> np.ndarray
 
 
 def load_frames(split_dir: Path) -> tuple[np.memmap, np.ndarray]:
-    """Memory-map a split: its frames, and where each replay starts (plus the total)."""
-    descr = json.loads((split_dir / DTYPE).read_text())['dtype']
-    dtype = np.dtype([tuple(field) for field in descr])
-    frames = np.memmap(split_dir / FRAMES, dtype=dtype, mode='r')
+    """Memory-map a flat split: its frames, and where each replay starts (plus the total)."""
+    frames = FlatFrames(split_dir)
+    return frames.rows, _offsets(split_dir, len(frames))
+
+
+def open_split(split_dir: Path) -> tuple[Frames, np.ndarray]:
+    """A split of either layout to read windows of, and where each replay starts (and the total)."""
+    meta = json.loads((split_dir / DTYPE).read_text())
+    frames = PackedFrames(split_dir) if meta.get('layout') == 'packed' else FlatFrames(split_dir)
+    return frames, _offsets(split_dir, len(frames))
+
+
+def _offsets(split_dir: Path, n_frames: int) -> np.ndarray:
     offsets = np.load(split_dir / EPISODES)
-    assert offsets[-1] == len(frames), f'{split_dir}: {FRAMES} and {EPISODES} disagree'
-    return frames, offsets
+    assert offsets[-1] == n_frames, f'{split_dir}: its frames and {EPISODES} disagree'
+    return offsets
 
 
-def load_codes(split_dir: Path) -> dict[str, np.ndarray]:
-    """Per column a split stores as codes, the float32 values they stand for."""
-    codes = json.loads((split_dir / DTYPE).read_text()).get('codes', {})
-    return {name: np.array(values, dtype=np.float32) for name, values in codes.items()}
+class Frames:
+    """
+    The frames of a split: their columns (`names`, in the record `dtype`), how many there are, and
+    `read`, which gives a window of them, column by column in the dtypes they are stored in. A
+    column in `codes` holds codes into the float32 values it maps to (see `widen`).
+    """
+
+    def __init__(self, split_dir: Path):
+        meta = json.loads((split_dir / DTYPE).read_text())
+        self.meta = meta
+        self.dtype = np.dtype([tuple(field) for field in meta['dtype']])
+        self.names: tuple[str, ...] = self.dtype.names or ()
+        self.codes = {
+            name: np.array(values, dtype=np.float32)
+            for name, values in meta.get('codes', {}).items()
+        }
+
+    def __len__(self) -> int:
+        raise NotImplementedError
+
+    def read(self, start: int, n: int) -> dict[str, np.ndarray]:
+        raise NotImplementedError
+
+
+class FlatFrames(Frames):
+    def __init__(self, split_dir: Path):
+        super().__init__(split_dir)
+        self.rows = np.memmap(split_dir / FRAMES, dtype=self.dtype, mode='r')
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def read(self, start: int, n: int) -> dict[str, np.ndarray]:
+        rows = self.rows[start : start + n]
+        return {name: rows[name] for name in self.names}
+
+
+class PackedFrames(Frames):
+    """A packed split (see the module docstring): a window decodes the blocks it touches."""
+
+    def __init__(self, split_dir: Path):
+        super().__init__(split_dir)
+        self.block, self.n_frames = self.meta['block'], self.meta['frames']
+        self.data = np.memmap(split_dir / PACKED, dtype=np.uint8, mode='r')
+        self.bounds = np.load(split_dir / BLOCKS)
+        assert len(self.bounds) - 1 == -(-self.n_frames // self.block), f'{split_dir}: {BLOCKS}?'
+        assert self.bounds[-1] == len(self.data), f'{split_dir}: {PACKED} and {BLOCKS} disagree'
+
+    def __len__(self) -> int:
+        return self.n_frames
+
+    def read(self, start: int, n: int) -> dict[str, np.ndarray]:
+        assert 0 <= start and start + n <= self.n_frames, f'{start} + {n} is past the frames'
+        first, last = start // self.block, (start + n - 1) // self.block
+        parts = [
+            self._unpack(
+                b, max(start - b * self.block, 0), min(start + n - b * self.block, self.block)
+            )
+            for b in range(first, last + 1)
+        ]
+        rows = parts[0] if len(parts) == 1 else np.concatenate(parts)
+        return {name: rows[name] for name in self.names}
+
+    def _unpack(self, b: int, lo: int, hi: int) -> np.ndarray:
+        """Records lo..hi of block b."""
+        m = min(self.block, self.n_frames - b * self.block)
+        raw = np.frombuffer(
+            zstd.decompress(self.data[self.bounds[b] : self.bounds[b + 1]]), np.uint8
+        )
+        assert len(raw) == m * self.dtype.itemsize, f'block {b} has {len(raw)} bytes'
+        return raw[self._gather(m)[lo:hi]].view(self.dtype).reshape(-1)
+
+    @functools.cache
+    def _gather(self, m: int) -> np.ndarray:
+        """Per record of a block of m frames and per byte of it, where that byte is in the block."""
+        starts, pos = [], 0
+        for name in self.names:
+            size = self.dtype[name].itemsize
+            starts += [pos + plane * m for plane in range(size)]
+            pos += size * m
+        return np.arange(m)[:, None] + np.array(starts)[None, :]
+
+
+def pack_block(rows: np.ndarray, level: int) -> bytes:
+    """A block of records as one zstd frame (see the module docstring)."""
+    planes = [
+        np.ascontiguousarray(rows[name]).view(np.uint8).reshape(len(rows), -1).T.tobytes()
+        for name in rows.dtype.names or ()
+    ]
+    # one thread: the blocks are compressed in parallel instead, and zstd's own default is all cores
+    return zstd.compress(b''.join(planes), level, 1)
 
 
 def encode(name: str, column: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -77,14 +189,6 @@ def encode(name: str, column: np.ndarray, values: np.ndarray) -> np.ndarray:
     return codes.astype(np.uint8)
 
 
-def write_dtype(split_dir: Path, dtype: np.dtype, codes: Mapping[str, np.ndarray]) -> None:
-    """Write `frames.json`: the records' dtype, and the values of the columns stored as codes."""
-    meta: dict = {'dtype': dtype.descr}
-    if codes:
-        meta['codes'] = {name: values.tolist() for name, values in codes.items()}
-    (split_dir / DTYPE).write_text(json.dumps(meta) + '\n')
-
-
 def load_egos(split_dir: Path) -> np.ndarray:
     """Per replay of an FvA split, the players to learn from (see the module docstring)."""
     egos = np.load(split_dir / EGOS)
@@ -97,8 +201,10 @@ class FramesWriter:
     Write replays into a split directory, one dict of equally long 1-D arrays per replay.
 
     The records take their columns in sorted order and their dtypes from the given columns; those
-    in `codes` are stored as codes into its values (see `encode`). The frames go into a temporary
-    file that only gets its real name in `finish`, so a split that exists is always complete.
+    in `codes` are stored as codes into its values (see `encode`). With a `block` size the split
+    is packed (see the module docstring), its blocks compressed by `workers` processes if any,
+    else flat. The frames go into a temporary file that only gets its real name in `finish`, and
+    is removed if writing fails, so a split that exists is always complete.
     """
 
     def __init__(
@@ -106,18 +212,29 @@ class FramesWriter:
         split_dir: Path,
         columns: Mapping[str, np.dtype],
         codes: Mapping[str, np.ndarray] = {},
+        block: int = 0,
+        level: int = LEVEL,
+        workers: int = 0,
     ):
         split_dir.mkdir(parents=True, exist_ok=True)
         self.split_dir = split_dir
         self.dtype = np.dtype([(name, columns[name]) for name in sorted(columns)])
         self.names = list(self.dtype.names or ())
         self.codes = {name: codes[name] for name in self.names if name in codes}
-        self.tmp = split_dir / (FRAMES + '.tmp')
+        self.block, self.level = block, level
+        self.path = split_dir / (PACKED if block else FRAMES)
+        self.tmp = self.path.with_name(self.path.name + '.tmp')
         self.out = open(self.tmp, 'wb')
         self.offsets = [0]
+        # packed: the frames not yet in a block, and the blocks being compressed, in order
+        self.pending = np.empty(0, dtype=self.dtype)
+        self.pool = ProcessPoolExecutor(workers) if block and workers else None
+        self.workers = workers
+        self.packing: deque[Future[bytes]] = deque()
+        self.bounds = [0]
 
     def write(self, replay: Mapping[str, np.ndarray]) -> None:
-        length = len(replay['frame'])
+        length = len(next(iter(replay.values())))
         rows = np.empty(length, dtype=self.dtype)
         for name in self.names:
             column = replay[name]
@@ -129,14 +246,53 @@ class FramesWriter:
             # a compact dtype must hold every value as it is
             if rows[name].dtype != column.dtype and not np.array_equal(rows[name], column):
                 raise ValueError(f'{name} does not fit in {rows[name].dtype}')
-        rows.tofile(self.out)
         self.offsets.append(self.offsets[-1] + length)
+        if not self.block:
+            rows.tofile(self.out)
+            return
+        self.pending = np.concatenate([self.pending, rows])
+        n_full = len(self.pending) // self.block * self.block
+        for lo in range(0, n_full, self.block):
+            self._pack(self.pending[lo : lo + self.block])
+        self.pending = self.pending[n_full:]
+
+    def _pack(self, rows: np.ndarray) -> None:
+        if self.pool is None:
+            self._put(pack_block(rows, self.level))
+            return
+        self.packing.append(self.pool.submit(pack_block, rows, self.level))
+        while len(self.packing) > 4 * self.workers:
+            self._put(self.packing.popleft().result())
+
+    def _put(self, blob: bytes) -> None:
+        self.out.write(blob)
+        self.bounds.append(self.bounds[-1] + len(blob))
 
     def finish(self) -> None:
+        meta: dict = {'dtype': self.dtype.descr}
+        if self.codes:
+            meta['codes'] = {name: values.tolist() for name, values in self.codes.items()}
+        if self.block:
+            if len(self.pending):
+                self._pack(self.pending)
+            while self.packing:
+                self._put(self.packing.popleft().result())
+            if self.pool is not None:
+                self.pool.shutdown()
+            np.save(self.split_dir / BLOCKS, np.array(self.bounds, dtype=np.int64))
+            meta |= {'layout': 'packed', 'block': self.block, 'level': self.level}
+            meta['frames'] = self.offsets[-1]
         self.out.close()
         np.save(self.split_dir / EPISODES, np.array(self.offsets, dtype=np.int64))
-        write_dtype(self.split_dir, self.dtype, self.codes)
-        os.replace(self.tmp, self.split_dir / FRAMES)
+        (self.split_dir / DTYPE).write_text(json.dumps(meta) + '\n')
+        os.replace(self.tmp, self.path)
+
+    def abort(self) -> None:
+        """Stop writing, and leave no frames behind."""
+        if self.pool is not None:
+            self.pool.shutdown(cancel_futures=True)
+        self.out.close()
+        self.tmp.unlink(missing_ok=True)
 
     def __enter__(self) -> FramesWriter:
         return self
@@ -150,4 +306,4 @@ class FramesWriter:
         if exc_type is None:
             self.finish()
         else:
-            self.out.close()
+            self.abort()

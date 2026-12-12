@@ -19,7 +19,7 @@ from loguru import logger
 from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
-from fax.dataprep.frames import load_codes, load_frames, widen
+from fax.dataprep.frames import open_split, widen
 from fax.utils.constants import NP_MASK_VALUE
 
 
@@ -53,9 +53,8 @@ def calculate_dataset_stats(path: Path) -> None:
     Returns:
         None, saves stats to stats.json in the given directory (alongside frames.bin).
     """
-    frames, offsets = load_frames(path)
-    names = frames.dtype.names or ()
-    codes = load_codes(path)
+    frames, offsets = open_split(path)
+    names = frames.names
     statistics = {}
     logger.info(f'Starting statistics calculation for dataset at {path}')
 
@@ -63,9 +62,9 @@ def calculate_dataset_stats(path: Path) -> None:
     for start, end in tqdm(
         zip(offsets[:-1], offsets[1:]), total=len(offsets) - 1, desc='Calculating statistics'
     ):
-        rows = frames[start:end]
+        rows = frames.read(start, end - start)
         for field_name in names:
-            field_data = np.ascontiguousarray(widen(rows[field_name], codes.get(field_name)))
+            field_data = np.ascontiguousarray(widen(rows[field_name], frames.codes.get(field_name)))
             if field_name not in statistics:
                 statistics[field_name] = {
                     'count': 0,

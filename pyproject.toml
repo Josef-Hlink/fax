@@ -23,6 +23,7 @@ dependencies = [
     "tensordict>=0.8.2",
     "torch>=2.0.1",
     "wandb>=0.19.11",
+    "zstd>=1.5.7.2",
 ]
 
 [project.optional-dependencies]

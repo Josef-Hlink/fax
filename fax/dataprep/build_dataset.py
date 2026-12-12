@@ -25,7 +25,7 @@ from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
 from fax.dataprep.database import DataBase
-from fax.dataprep.frames import EGOS, FramesWriter
+from fax.dataprep.frames import BLOCK, EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
 from fax.utils.schema import (
@@ -78,7 +78,7 @@ def build_dataset(
     db.create_replays_table()
     for bucket in buckets:
         splits = pick_replays(db, BUCKETS.index(bucket), n_train, n_val, seed)
-        _write_splits(mds_dir, bucket, splits, columns, COMPACT_CODES if compact else {})
+        _write_splits(mds_dir, bucket, splits, columns, compact)
     db.close()
 
 
@@ -129,7 +129,7 @@ def build_fva(
     db.set_split([r['file_name'] for r in train if r['split'] is None], 'train')
     db.close()
     splits = {'train': train, 'val': val}
-    _write_splits(mds_dir, 'fva', splits, _columns(slim, compact), COMPACT_CODES if compact else {})
+    _write_splits(mds_dir, 'fva', splits, _columns(slim, compact), compact)
     meta = {
         'ranks': list(ranks),
         'seed': seed,
@@ -160,18 +160,22 @@ def _write_splits(
     name: str,
     splits: Dict[str, List[Dict[str, Any]]],
     columns: Dict[str, np.dtype],
-    codes: Dict[str, np.ndarray],
+    compact: bool,
 ) -> None:
     """
-    Copy the replays of each split from the pools into `mds_dir/name/<split>`, the columns in
-    `codes` as codes into its values.
+    Copy the replays of each split from the pools into `mds_dir/name/<split>`; if `compact`, with
+    the sticks and shoulders as codes, packed (see frames.py).
     """
     # go through the pools part by part, as reading a part means unpacking its shards
     wanted: Dict[str, List[tuple[int, str, int]]] = defaultdict(list)
     for split, replays in splits.items():
         for r in replays:
             wanted[r['pool_part']].append((r['pool_pos'], split, r.get('egos', 0)))
-    writers = {split: FramesWriter(mds_dir / name / split, columns, codes) for split in splits}
+    codes, block = (COMPACT_CODES, BLOCK) if compact else ({}, 0)
+    writers = {
+        split: FramesWriter(mds_dir / name / split, columns, codes, block, workers=4)
+        for split in splits
+    }
     egos: Dict[str, List[int]] = defaultdict(list)
     for part in tqdm(sorted(wanted), desc=f'Building {name}'):
         # unpack in a scratch directory, not in the pool
@@ -219,7 +223,8 @@ if __name__ == '__main__':
     parser.add_argument(
         '--compact',
         action='store_true',
-        help='Keep only the columns the agents read, in narrow dtypes: 55%% smaller than --slim. '
+        help='Keep only the columns the agents read, in narrow dtypes, packed into zstd blocks: '
+        'about 17 bytes a frame against 364 for --slim. '
         'Not for the projectile inputs.',
     )
     args = parser.parse_args()
