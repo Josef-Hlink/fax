@@ -22,6 +22,7 @@ dropout = 0.1
 gamma = 0.999
 inputs = "base"
 heads = "detached"
+pos = "relative"
 [OPTIM]
 lr = 3e-4
 wd = 1e-2

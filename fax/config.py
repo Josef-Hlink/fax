@@ -87,6 +87,11 @@ class ModelCFG:
     gamma: float
     inputs: str
     heads: str
+    pos: str
+
+
+# What a model field added later meant for the runs before it, when their saved config lacks it
+LEGACY_MODEL_FIELDS = {'pos': 'relative'}
 
 
 @attr.s(auto_attribs=True, frozen=True)
@@ -234,6 +239,8 @@ def cfg_from_dict(d: dict) -> CFG:
         for field in attr.fields(cls):
             # a field added after the run started takes its default
             default = DEFAULTS.get(section, {}).get(field.name.replace('_', '-'))
+            if section == 'MODEL':
+                default = LEGACY_MODEL_FIELDS.get(field.name, default)
             val = values.get(field.name, default)
             if field.type is Path:
                 val = Path(val)
@@ -268,6 +275,7 @@ def with_model_cfg(cfg: CFG, weights_path: Path) -> CFG:
         return cfg
     saved = json.loads(path.read_text())
     fields = {f.name for f in attr.fields(ModelCFG)}
+    saved = {**LEGACY_MODEL_FIELDS, **saved}
     model = attr.evolve(cfg.model, **{k: v for k, v in saved.items() if k in fields})
     return attr.evolve(cfg, model=model)
 

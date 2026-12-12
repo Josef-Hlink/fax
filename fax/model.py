@@ -71,7 +71,7 @@ class Model(nn.Module):
             dict(
                 proj_down=nn.Linear(self.input_size, cfg.model.emb_dim),
                 drop=nn.Dropout(cfg.model.dropout),
-                h=nn.ModuleList([_BlockRelativePosition(cfg) for _ in range(cfg.model.n_layers)]),
+                h=nn.ModuleList([_Block(cfg) for _ in range(cfg.model.n_layers)]),
                 ln_f=nn.LayerNorm(self.n_embd, bias=True),
             )
         )
@@ -313,13 +313,72 @@ class _CausalSelfAttentionRelativePosition(nn.Module):
         return y
 
 
-class _BlockRelativePosition(nn.Module):
-    """A single Transformer block with relative position attention."""
+class _CausalSelfAttentionRoPE(nn.Module):
+    """
+    Self-attention with rotary position embeddings (RoPE), causal mask. Each query and key is
+    rotated by an angle proportional to its frame's position, so their dot product depends only on
+    how far apart the two frames are: relative positions without a bias matrix, which lets the
+    fused kernel use its causal flash path.
+    """
+
+    def __init__(self, cfg: CFG) -> None:
+        super().__init__()
+        assert cfg.model.emb_dim % cfg.model.n_heads == 0
+        self.block_size = cfg.model.seq_len
+        self.n_embd = cfg.model.emb_dim
+        self.n_heads = cfg.model.n_heads
+        self.hs = self.n_embd // cfg.model.n_heads
+        assert self.hs % 2 == 0, 'RoPE needs an even head size'
+        self.dropout = cfg.model.dropout
+
+        self.c_attn = nn.Linear(self.n_embd, 3 * self.n_embd, bias=True)
+        self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=True)
+        self.resid_dropout = nn.Dropout(self.dropout)
+
+        # angle of position t in pair i: t / 10000^(2i / hs)
+        inv_freq = 1.0 / (10000 ** (torch.arange(0, self.hs, 2).float() / self.hs))
+        angles = torch.outer(torch.arange(self.block_size).float(), inv_freq)  # (L, hs/2)
+        self.cos: torch.Tensor
+        self.sin: torch.Tensor
+        self.register_buffer('cos', angles.cos().repeat(1, 2), persistent=False)  # (L, hs)
+        self.register_buffer('sin', angles.sin().repeat(1, 2), persistent=False)
+
+    def rotate(self, x: torch.Tensor) -> torch.Tensor:
+        L = x.size(-2)
+        x1, x2 = x.chunk(2, dim=-1)
+        rotated = torch.cat((-x2, x1), dim=-1)
+        return (x * self.cos[:L] + rotated * self.sin[:L]).to(x.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, L, D = x.size()
+        assert L <= self.block_size, f'seq len {L} > block_size {self.block_size}'
+
+        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
+        q = q.view(B, L, self.n_heads, self.hs).transpose(1, 2)  # (B, H, L, hs)
+        k = k.view(B, L, self.n_heads, self.hs).transpose(1, 2)
+        v = v.view(B, L, self.n_heads, self.hs).transpose(1, 2)
+        q, k = self.rotate(q), self.rotate(k)
+
+        dropout = self.dropout if self.training else 0.0
+        y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout, is_causal=True)
+        y = y.transpose(1, 2).contiguous().view(B, L, D)
+        y = self.resid_dropout(self.c_proj(y))
+        return y
+
+
+ATTENTION_BY_POS = {
+    'relative': _CausalSelfAttentionRelativePosition,
+    'rope': _CausalSelfAttentionRoPE,
+}
+
+
+class _Block(nn.Module):
+    """A single Transformer block, its attention picked by cfg.model.pos."""
 
     def __init__(self, cfg: CFG) -> None:
         super().__init__()
         self.ln_1 = nn.LayerNorm(cfg.model.emb_dim, bias=True)
-        self.attn = _CausalSelfAttentionRelativePosition(cfg)
+        self.attn = ATTENTION_BY_POS[cfg.model.pos](cfg)
         self.ln_2 = nn.LayerNorm(cfg.model.emb_dim, bias=True)
         self.mlp = _MLP(cfg)
 
@@ -333,7 +392,7 @@ if __name__ == '__main__':
     # simple test with random tensors
     exposed_args = {
         'BASE': 'debug',
-        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs heads',
+        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs heads pos',
         'TRAINING': 'batch-size',
     }
     parser = create_parser(exposed_args)

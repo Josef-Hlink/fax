@@ -22,6 +22,7 @@ dropout = "Dropout rate."
 gamma = "Discount factor for future rewards in closed-loop evaluation."
 heads = "How each controller head sees the ones before it: detached (their logits, so in effect not at all) or autoregressive (the true press in training, its own sample in play)."
 inputs = "Input feature set: base (position, percent, ...), extended (also animation frame, hitstun, hitlag, speeds) or projectiles (extended plus the projectiles on screen; needs a dataset built without --slim)."
+pos = "How attention knows where frames are: relative (Shaw-style learned relative positions, a bias matrix per layer; every run before Dec 2026) or rope (rotary embeddings: no parameters, and attention runs on the causal flash kernel)."
 [OPTIM]
 lr = "Learning rate."  # TODO: refer to docs for these params
 wd = "Weight decay."
