@@ -31,7 +31,7 @@ from tqdm import tqdm
 from fax.config import CFG, cfg_from_dict, create_parser, model_cfg_path, parse_args
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
-from fax.training.dataloader import get_dataloaders
+from fax.training.dataloader import EpochSampler, get_dataloaders
 from fax.utils.constants import MATCHUP_TO_BUCKET
 from fax.utils.writer import DummyWriter, WandbWriter
 
@@ -73,6 +73,7 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
 
     if phase == 'pretrain':
         for epoch in range(start_epoch, cfg.training.n_epochs + 1):
+            sampler(own_train_loader).set_epoch(epoch)
             train_loss = trainer.train_epoch(
                 own_train_loader, epoch, cfg.training.n_epochs, (epoch - 1) * steps_per_epoch
             )
@@ -114,6 +115,8 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
 
     first_ft_step = cfg.training.n_epochs * steps_per_epoch
     for epoch in range(start_epoch, cfg.training.n_finetune_epochs + 1):
+        # epochs on from pretraining's, as an FvF run finetunes on the loader it pretrained on
+        sampler(fvf_train_loader).set_epoch(cfg.training.n_epochs + epoch)
         train_loss = trainer.train_epoch(
             fvf_train_loader,
             epoch,
@@ -325,6 +328,11 @@ class Trainer(torch.nn.Module):
 
 # bump when the checkpoint layout changes
 CKPT_VERSION = 1
+
+
+def sampler(loader: DataLoader | None) -> EpochSampler:
+    assert loader is not None and isinstance(loader.sampler, EpochSampler)
+    return loader.sampler
 
 
 def atomic_save(obj: Any, path: Path) -> None:

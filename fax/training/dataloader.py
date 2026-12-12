@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Iterator, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 from tensordict import TensorDict
-from torch.utils.data import DataLoader, Dataset, RandomSampler
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from fax.config import CFG, create_parser, parse_args
 from fax.dataprep.frames import load_egos, load_frames, widen
@@ -65,11 +65,15 @@ class FAXDataset(Dataset):
     def __len__(self) -> int:
         return len(self.replays)
 
-    def __getitem__(self, idx: int) -> TensorDict:
+    def __getitem__(self, item: tuple[int, int]) -> TensorDict:
+        """The sample of replay `item[0]` (of this dataset's replays) whose window and player the
+        seed `item[1]` picks: the same sample whichever worker draws it, and whenever."""
+        idx, seed = item
+        rng = random.Random(seed)
         idx = int(self.replays[idx])
         # read a random window of the replay
         start, end = int(self.offsets[idx]), int(self.offsets[idx + 1])
-        start += random.randint(0, end - start - self.window)
+        start += rng.randint(0, end - start - self.window)
         rows = self.frames[start : start + self.window]
         sample_td = convert_ndarray_to_tensordict({name: widen(rows[name]) for name in self.names})
 
@@ -77,14 +81,14 @@ class FAXDataset(Dataset):
         if self.matchup == 'FvF' or self.matchup == 'XvX':
             # arbitrary since matchup is symmetric; using both doubles the data of these two
             # matchups, which is unfair when comparing them to FvX and XvF, hence opt-in
-            ego: Player = random.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
+            ego: Player = rng.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
         elif self.matchup == 'FvX':
             ego: Player = 'p1' if sample_td['p1_character'][0] == FOX else 'p2'
         elif self.matchup == 'FvA':
             # the qualifying Fox; when both are, either in training and player 1 in validation
             egos = int(self.egos[idx])  # type: ignore[index]
             if egos == 3:
-                ego = random.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
+                ego = rng.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
             else:
                 ego = 'p1' if egos == 1 else 'p2'
         else:  # matchup == 'XvF'
@@ -106,6 +110,38 @@ class FAXDataset(Dataset):
         return TensorDict(payload, batch_size=())
 
 
+class EpochSampler(Sampler[tuple[int, int]]):
+    """
+    Draws an epoch's samples: `n_samples` replays at random, each at most once while it can, and a
+    seed for each that picks its window and player (FAXDataset.__getitem__). Everything follows
+    from (seed, epoch), set with set_epoch before each epoch, and nothing from any RNG's state: so
+    the loader workers can live through the run, and a resumed run draws what the uninterrupted
+    one would have. Without set_epoch, every epoch draws the same samples (fixed validation sets).
+    """
+
+    def __init__(self, n_replays: int, n_samples: int, seed: int) -> None:
+        self.n_replays, self.n_samples, self.seed = n_replays, n_samples, seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return self.n_samples
+
+    def __iter__(self) -> Iterator[tuple[int, int]]:
+        g = torch.Generator().manual_seed(self.seed * 1_000_003 + self.epoch)
+        n_perms = -(-self.n_samples // self.n_replays)
+        replays = torch.cat([torch.randperm(self.n_replays, generator=g) for _ in range(n_perms)])
+        seeds = torch.randint(0, 2**62, (self.n_samples,), generator=g)
+        return zip(replays[: self.n_samples].tolist(), seeds.tolist())
+
+
+# The validation sets: the same samples every time, in every run (whatever its seed), so their
+# losses compare between epochs and between runs
+VAL_SEED = 1234
+
+
 def split_dir(cfg: CFG, matchup: str, split: str) -> Path:
     return (cfg.paths.mds / MATCHUP_TO_BUCKET[matchup]).expanduser() / split
 
@@ -116,7 +152,9 @@ def get_dataloaders(
     """
     Create train and validation dataloaders.
 
-    An epoch draws n_samples (n_val_samples) replays of the split at random, each at most once.
+    An epoch draws n_samples replays of the train split at random, each at most once (see
+    EpochSampler; call `loader.sampler.set_epoch(epoch)` first). Validation draws the same
+    n_val_samples samples every time.
 
     Args:
         cfg: Training configuration containing batch size, num workers, etc.
@@ -134,16 +172,21 @@ def get_dataloaders(
         if split == 'train' and not train:
             continue
         dataset = FAXDataset(cfg, matchup, split)
+        seed = cfg.base.seed if split == 'train' else VAL_SEED
+        workers = cfg.training.n_dataworkers
         loaders.append(
             DataLoader(
                 dataset,
                 batch_size=cfg.training.batch_size,
-                sampler=RandomSampler(dataset, num_samples=n_samples),
+                sampler=EpochSampler(len(dataset), n_samples, seed),
                 collate_fn=collate_tensordicts,
-                num_workers=cfg.training.n_dataworkers,
+                num_workers=workers,
                 pin_memory=True,
-                persistent_workers=False,
-                prefetch_factor=2,
+                # the samples don't depend on the workers' RNGs (EpochSampler), so they can stay
+                persistent_workers=workers > 0,
+                prefetch_factor=2 if workers > 0 else None,
+                # the workers' seeds, from a generator of the loader's own, not the global RNG
+                generator=torch.Generator().manual_seed(seed),
             )
         )
     return loaders[0], loaders[1]
