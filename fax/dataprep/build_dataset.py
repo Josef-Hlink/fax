@@ -13,7 +13,6 @@ in which a Fox of those ranks plays, e.g. only Master Foxes.
 
 import json
 import sys
-import tempfile
 from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
@@ -21,13 +20,13 @@ from typing import Any, Dict, List, Sequence
 
 import numpy as np
 from loguru import logger
-from streaming import StreamingDataset
 from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
 from fax.dataprep.database import DataBase
 from fax.dataprep.frames import BLOCK, EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
+from fax.dataprep.pools import PoolReader
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
 from fax.utils.schema import (
     COMPACT_CODES,
@@ -170,7 +169,7 @@ def _write_splits(
     the sticks and shoulders as codes, packed (see frames.py). Returns per split how many values
     each code table had to add.
     """
-    # go through the pools part by part, as reading a part means unpacking its shards
+    # go through the pools part by part, in order: each part read front to back
     wanted: Dict[str, List[tuple[int, str, int, str]]] = defaultdict(list)
     for split, replays in splits.items():
         for r in replays:
@@ -186,24 +185,15 @@ def _write_splits(
             for split in splits
         }
         for part in tqdm(sorted(wanted), desc=f'Building {name}'):
-            # unpack in a scratch directory, not in the pool
-            with tempfile.TemporaryDirectory(dir=mds_dir, prefix='fax-build-') as cache:
-                pool = StreamingDataset(
-                    remote=(mds_dir / POOL_DIR / part).as_posix(),
-                    local=cache,
-                    shuffle=False,
-                    batch_size=1,
-                )
-                for pos, split, ego, file_name in sorted(wanted[part]):
-                    sample = pool[pos]
-                    try:
-                        writers[split].write(
-                            {column: sample[column] for column in columns}, label=file_name
-                        )
-                    except ValueError as e:
-                        raise ValueError(f'{part}, replay {pos}: {e}') from e
-                    egos[split].append(ego)
-                del pool
+            pool = PoolReader(mds_dir / POOL_DIR / part)
+            for pos, split, ego, file_name in sorted(wanted[part]):
+                # only the columns asked for, so a compact split decodes only their group
+                replay = pool.read(pos, names=list(columns), decode=True)
+                try:
+                    writers[split].write(replay, label=file_name)
+                except ValueError as e:
+                    raise ValueError(f'{part}, replay {pos}: {e}') from e
+                egos[split].append(ego)
     for split in splits:
         if any(egos[split]):
             np.save(mds_dir / name / split / EGOS, np.array(egos[split], dtype=np.int8))

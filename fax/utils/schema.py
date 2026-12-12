@@ -209,8 +209,3 @@ COMPACT_CODES: dict[str, np.ndarray] = {
     )
     for name in names
 }
-
-# Create a mapping of column names to human-readable dtype strings.
-MDS_DTYPE_STR_BY_COLUMN = {
-    name: f'ndarray:{np.dtype(dtype).name}' for name, dtype in NP_TYPE_BY_COLUMN.items()
-}

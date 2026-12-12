@@ -3,7 +3,7 @@
 
 """
 This script converts every indexed replay (see index_slp.py) of the .zip archives into pools
-of MDS shards, one pool per bucket (nofox, onefox, twofox) and archive. This is the slow step,
+(see pools.py), one pool per bucket (nofox, onefox, twofox) and archive. This is the slow step,
 and it only has to happen once per archive: after it, the archive is no longer needed.
 build_dataset.py then puts together the datasets the agents train on from the pools.
 """
@@ -21,19 +21,19 @@ from zipfile import ZipFile
 import melee
 import numpy as np
 from loguru import logger
-from streaming import MDSWriter
 from tqdm import tqdm
 
 from fax.config import create_parser, parse_args
 from fax.dataprep.database import DataBase
 from fax.dataprep.index_slp import BUCKETS, scratch_dir
+from fax.dataprep.pools import PoolWriter
 from fax.dataprep.slp_reader import extract_member
 from fax.utils.constants import NP_MASK_VALUE
 from fax.utils.gamestate_utils import FrameData, extract_and_append_gamestate_inplace
-from fax.utils.schema import MDS_DTYPE_STR_BY_COLUMN, NP_TYPE_BY_COLUMN, RANK_INDEX
+from fax.utils.schema import NP_TYPE_BY_COLUMN, RANK_INDEX
 
 
-POOL_DIR = 'pool'  # inside the directory of the MDS datasets
+POOL_DIR = 'pool'  # inside the directory of the datasets (cfg.paths.mds)
 
 # archives opened by this worker process
 _zip_archs: Dict[Path, ZipFile] = {}
@@ -199,35 +199,27 @@ def process_replay(replay_path: Path, replay_uuid: int) -> Optional[Dict[str, An
     return sample
 
 
-def process_replays(jobs: List[Tuple[Any, ...]], mds_dir: Path, n_workers: int) -> List[str]:
-    """Process replays into an MDS dataset.
+def process_replays(jobs: List[Tuple[Any, ...]], part_dir: Path, n_workers: int) -> List[str]:
+    """Process replays into a pool part (see pools.py).
     Args:
         jobs: What `process_job` needs of every replay.
-        mds_dir: Directory where the MDS dataset will be created.
+        part_dir: Directory of the part, which must not exist yet.
         n_workers: Number of worker processes.
     Returns:
-        The file names of the replays that were written, in the order of the dataset.
+        The file names of the replays that were written, in the order of the part.
     """
-    logger.info(f'Processing {len(jobs)} replays into MDS dataset at {mds_dir}...')
-    mds_dir.mkdir(parents=True, exist_ok=True)
-
+    logger.info(f'Processing {len(jobs)} replays into pool part {part_dir}...')
     written: List[str] = []
-    with MDSWriter(
-        out=mds_dir.as_posix(),
-        columns=MDS_DTYPE_STR_BY_COLUMN,
-        compression='zstd',
-        size_limit=1 << 31,  # Write 2GB shards, data is repetitive so compression is 10-20x
-        exist_ok=True,
-    ) as out:
+    with PoolWriter(part_dir) as out:
         with mp.Pool(n_workers) as pool:
             results = pool.imap_unordered(process_job, jobs)
-            for file_name, sample in tqdm(results, total=len(jobs), desc=f'Processing {mds_dir}'):
+            for file_name, sample in tqdm(results, total=len(jobs), desc=f'Processing {part_dir}'):
                 if sample is not None:
-                    out.write(sample)
+                    out.write(sample, label=file_name)
                     written.append(file_name)
                 else:
                     logger.debug(f'Skipping invalid replay {file_name}')
-    logger.info(f'Wrote {len(written)} replays to {mds_dir}')
+    logger.info(f'Wrote {len(written)} replays to {part_dir}')
     return written
 
 
