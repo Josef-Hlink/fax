@@ -89,7 +89,15 @@ def drop_cached(rows: np.memmap, start: int, stop: int) -> None:
 
 
 def open_split(split_dir: Path) -> tuple[Frames, np.ndarray]:
-    """A split of either layout to read windows of, and where each replay starts (and the total)."""
+    """
+    A split of any layout (or a view of the pools, see pools.py) to read windows of, and where
+    each replay starts (and the total).
+    """
+    from fax.dataprep.pools import VIEW, PoolView  # pools.py builds on this module
+
+    if (split_dir / VIEW).exists():
+        frames: Frames = PoolView(split_dir)
+        return frames, _offsets(split_dir, len(frames))
     meta = json.loads((split_dir / DTYPE).read_text())
     frames = PackedFrames(split_dir) if meta.get('layout') == 'packed' else FlatFrames(split_dir)
     return frames, _offsets(split_dir, len(frames))
