@@ -130,7 +130,7 @@ def build_fva(
     db.set_split([r['file_name'] for r in train if r['split'] is None], 'train')
     db.close()
     splits = {'train': train, 'val': val}
-    _write_splits(mds_dir, 'fva', splits, _columns(slim, compact), compact)
+    appended = _write_splits(mds_dir, 'fva', splits, _columns(slim, compact), compact)
     meta = {
         'ranks': list(ranks),
         'seed': seed,
@@ -141,6 +141,8 @@ def build_fva(
             f'n_{split}_fox_sides': sum(bin(r['egos']).count('1') for r in rs)
             for split, rs in splits.items()
         },
+        # values the game should not give, added to the code tables (see FramesWriter)
+        'appended_codes': appended,
     }
     (mds_dir / 'fva' / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
     logger.info(f'FvA: {meta}')
@@ -162,16 +164,17 @@ def _write_splits(
     splits: Dict[str, List[Dict[str, Any]]],
     columns: Dict[str, np.dtype],
     compact: bool,
-) -> None:
+) -> Dict[str, Dict[str, int]]:
     """
     Copy the replays of each split from the pools into `mds_dir/name/<split>`; if `compact`, with
-    the sticks and shoulders as codes, packed (see frames.py).
+    the sticks and shoulders as codes, packed (see frames.py). Returns per split how many values
+    each code table had to add.
     """
     # go through the pools part by part, as reading a part means unpacking its shards
-    wanted: Dict[str, List[tuple[int, str, int]]] = defaultdict(list)
+    wanted: Dict[str, List[tuple[int, str, int, str]]] = defaultdict(list)
     for split, replays in splits.items():
         for r in replays:
-            wanted[r['pool_part']].append((r['pool_pos'], split, r.get('egos', 0)))
+            wanted[r['pool_part']].append((r['pool_pos'], split, r.get('egos', 0), r['file_name']))
     codes, block = (COMPACT_CODES, BLOCK) if compact else ({}, 0)
     egos: Dict[str, List[int]] = defaultdict(list)
     # leaving the stack finishes the writers, or if anything failed removes their frames
@@ -191,10 +194,12 @@ def _write_splits(
                     shuffle=False,
                     batch_size=1,
                 )
-                for pos, split, ego in sorted(wanted[part]):
+                for pos, split, ego, file_name in sorted(wanted[part]):
                     sample = pool[pos]
                     try:
-                        writers[split].write({column: sample[column] for column in columns})
+                        writers[split].write(
+                            {column: sample[column] for column in columns}, label=file_name
+                        )
                     except ValueError as e:
                         raise ValueError(f'{part}, replay {pos}: {e}') from e
                     egos[split].append(ego)
@@ -203,6 +208,10 @@ def _write_splits(
         if any(egos[split]):
             np.save(mds_dir / name / split / EGOS, np.array(egos[split], dtype=np.int8))
         logger.info(f'Wrote {len(splits[split])} replays to {mds_dir / name / split}')
+    return {
+        split: {column: n for column, n in writer.appended.items() if n}
+        for split, writer in writers.items()
+    }
 
 
 if __name__ == '__main__':

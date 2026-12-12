@@ -37,6 +37,7 @@ from typing import Mapping, Optional
 
 import numpy as np
 import zstd
+from loguru import logger
 
 FRAMES = 'frames.bin'
 PACKED = 'frames.zst'
@@ -189,6 +190,14 @@ def encode(name: str, column: np.ndarray, values: np.ndarray) -> np.ndarray:
     return codes.astype(np.uint8)
 
 
+def unseen(column: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """The values of a float32 column that aren't in `values`, bit for bit, in first-seen order."""
+    bits = np.ascontiguousarray(column).view(np.uint32)
+    new = bits[~np.isin(bits, values.view(np.uint32))]
+    _, first = np.unique(new, return_index=True)
+    return new[np.sort(first)].view(np.float32)
+
+
 def load_egos(split_dir: Path) -> np.ndarray:
     """Per replay of an FvA split, the players to learn from (see the module docstring)."""
     egos = np.load(split_dir / EGOS)
@@ -201,10 +210,14 @@ class FramesWriter:
     Write replays into a split directory, one dict of equally long 1-D arrays per replay.
 
     The records take their columns in sorted order and their dtypes from the given columns; those
-    in `codes` are stored as codes into its values (see `encode`). With a `block` size the split
-    is packed (see the module docstring), its blocks compressed by `workers` processes if any,
-    else flat. The frames go into a temporary file that only gets its real name in `finish`, and
-    is removed if writing fails, so a split that exists is always complete.
+    in `codes` are stored as codes into its values (see `encode`). A value not among them is
+    appended to its column's table if `extend` (and logged, and counted in `frames.json`), as long
+    as the table stays within 256 values, and refused otherwise; it is never rounded. The tables
+    grow in the order the values are first written, so the same replays give the same split.
+
+    With a `block` size the split is packed (see the module docstring), its blocks compressed by
+    `workers` processes if any, else flat. The frames go into a temporary file that only gets its
+    real name in `finish`, and is removed if writing fails, so a split that exists is complete.
     """
 
     def __init__(
@@ -215,12 +228,17 @@ class FramesWriter:
         block: int = 0,
         level: int = LEVEL,
         workers: int = 0,
+        extend: bool = True,
     ):
         split_dir.mkdir(parents=True, exist_ok=True)
         self.split_dir = split_dir
         self.dtype = np.dtype([(name, columns[name]) for name in sorted(columns)])
         self.names = list(self.dtype.names or ())
-        self.codes = {name: codes[name] for name in self.names if name in codes}
+        self.codes = {
+            name: np.array(codes[name], np.float32) for name in self.names if name in codes
+        }
+        self.extend = extend
+        self.appended = dict.fromkeys(self.codes, 0)
         self.block, self.level = block, level
         self.path = split_dir / (PACKED if block else FRAMES)
         self.tmp = self.path.with_name(self.path.name + '.tmp')
@@ -233,14 +251,21 @@ class FramesWriter:
         self.packing: deque[Future[bytes]] = deque()
         self.bounds = [0]
 
-    def write(self, replay: Mapping[str, np.ndarray]) -> None:
+    def write(self, replay: Mapping[str, np.ndarray], label: str = '') -> None:
+        """Append a replay; `label` names it when a code table grows."""
         length = len(next(iter(replay.values())))
         rows = np.empty(length, dtype=self.dtype)
         for name in self.names:
             column = replay[name]
             assert column.shape == (length,), f'{name} has shape {column.shape}, not ({length},)'
             if name in self.codes:
-                rows[name] = encode(name, column, self.codes[name])
+                try:
+                    rows[name] = encode(name, column, self.codes[name])
+                except ValueError:
+                    if not self.extend:
+                        raise
+                    self._grow(name, column, label)
+                    rows[name] = encode(name, column, self.codes[name])
                 continue
             rows[name] = column
             # a compact dtype must hold every value as it is
@@ -255,6 +280,23 @@ class FramesWriter:
         for lo in range(0, n_full, self.block):
             self._pack(self.pending[lo : lo + self.block])
         self.pending = self.pending[n_full:]
+
+    def _grow(self, name: str, column: np.ndarray, label: str) -> None:
+        """Append the values of `column` that its code table lacks."""
+        new = unseen(column, self.codes[name])
+        if not len(new):
+            return
+        if len(self.codes[name]) + len(new) > 256:
+            raise ValueError(
+                f'{name} would need {len(self.codes[name]) + len(new)} codes ({label})'
+            )
+        for value in new:
+            logger.warning(
+                f'{name}: new code {len(self.codes[name])} for {value!r} '
+                + f'(0x{value.view(np.uint32):08x}) in {label or "a replay"}'
+            )
+            self.codes[name] = np.append(self.codes[name], value)
+        self.appended[name] += len(new)
 
     def _pack(self, rows: np.ndarray) -> None:
         if self.pool is None:
@@ -272,6 +314,7 @@ class FramesWriter:
         meta: dict = {'dtype': self.dtype.descr}
         if self.codes:
             meta['codes'] = {name: values.tolist() for name, values in self.codes.items()}
+            meta['appended'] = self.appended
         if self.block:
             if len(self.pending):
                 self._pack(self.pending)
