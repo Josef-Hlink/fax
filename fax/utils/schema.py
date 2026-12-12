@@ -140,43 +140,57 @@ UNUSED_COLUMNS = frozenset(
     + ['p1_rank', 'p2_rank']
 )
 
-# The columns the agents read (without the projectile inputs) in the narrowest dtype that holds
-# every value seen, for compact datasets (build_dataset.py --compact, compact.py): 127 bytes a
-# frame instead of 364 for a slim one, and about 17 once packed (frames.py). Integers shrink;
-# floats stay float32, as float16 would round positions and speeds, but the sticks and shoulders
-# become codes (COMPACT_CODES). Left out: frame, replay_uuid, ports, the ECB (zeros and garbage
-# in every replay), invulnerability_left (always 0), d-pad and start.
-_COMPACT_PLAYER = {
+# Every column in the narrowest dtype that holds every value the game gives, as the pools store
+# them (pools.py) and compact splits too (build_dataset.py --compact, compact.py): 411 bytes a
+# frame instead of 628. Integers shrink; floats stay float32, as float16 would round positions and
+# speeds, but the sticks and shoulders become uint8 codes (COMPACT_CODES). frame, replay_uuid and
+# a projectile's age keep 32 bits. A value that does not fit is refused, not cut.
+_NARROW_PLAYER = {
+    'port': np.uint8,
     'character': np.uint8,
     'action': np.int16,
     'action_frame': np.int16,
-    'percent': np.float32,
     'stock': np.int8,
     'facing': np.uint8,
     'invulnerable': np.uint8,
+    'invulnerability_left': np.int16,
     'jumps_left': np.int8,
     'on_ground': np.uint8,
-    'shield_strength': np.float32,
-    'position_x': np.float32,
-    'position_y': np.float32,
     'hitstun_left': np.int16,
     'hitlag_left': np.int16,
-    'speed_air_x_self': np.float32,
-    'speed_ground_x_self': np.float32,
-    'speed_y_self': np.float32,
-    'speed_x_attack': np.float32,
-    'speed_y_attack': np.float32,
+    'rank': np.uint8,
     'main_stick_x': np.uint8,
     'main_stick_y': np.uint8,
     'c_stick_x': np.uint8,
     'c_stick_y': np.uint8,
     'l_shoulder': np.uint8,
     'r_shoulder': np.uint8,
-    **{f'button_{b}': np.uint8 for b in ('a', 'b', 'x', 'y', 'z', 'l', 'r')},
+    **{f'button_{b}': np.uint8 for b in ('a', 'b', 'x', 'y', 'z', 'l', 'r', 'start', 'd_up')},
 }
+_NARROW_PROJECTILE = {'type': np.int16, 'subtype': np.int16, 'owner': np.uint8}
+STORED_TYPE_BY_COLUMN: dict[str, DTypeLike] = dict(NP_TYPE_BY_COLUMN)
+STORED_TYPE_BY_COLUMN['stage'] = np.uint8
+for _p in ('p1', 'p2'):
+    for _name, _dtype in _NARROW_PLAYER.items():
+        STORED_TYPE_BY_COLUMN[f'{_p}_{_name}'] = _dtype
+for _slot in range(N_PROJECTILE_SLOTS):
+    for _field, _dtype in _NARROW_PROJECTILE.items():
+        STORED_TYPE_BY_COLUMN[f'projectile{_slot}_{_field}'] = _dtype
+
+# The columns the agents read without the projectile inputs, all a compact split keeps: 127 bytes
+# a frame instead of 364 for a slim split, and about 17 once packed (frames.py). Left out: frame,
+# replay_uuid, ports, the ECB (zeros and garbage in every replay), invulnerability_left (always
+# 0), d-pad, start and rank.
+_COMPACT_PLAYER = (
+    'character action action_frame percent stock facing invulnerable jumps_left on_ground '
+    'shield_strength position_x position_y hitstun_left hitlag_left speed_air_x_self '
+    'speed_ground_x_self speed_y_self speed_x_attack speed_y_attack main_stick_x main_stick_y '
+    'c_stick_x c_stick_y l_shoulder r_shoulder button_a button_b button_x button_y button_z '
+    'button_l button_r'
+).split()
 COMPACT_TYPE_BY_COLUMN: dict[str, DTypeLike] = {
-    'stage': np.uint8,
-    **{f'{p}_{name}': dtype for p in ('p1', 'p2') for name, dtype in _COMPACT_PLAYER.items()},
+    name: STORED_TYPE_BY_COLUMN[name]
+    for name in ['stage'] + [f'{p}_{name}' for p in ('p1', 'p2') for name in _COMPACT_PLAYER]
 }
 
 # Melee reads a stick as k / 80 for an integer k in -80..80 (0 inside the deadzone, |k| <= 22),
