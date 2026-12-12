@@ -4,77 +4,155 @@ without parsing replays again (slp_to_mds.py writes them, build_dataset.py reads
 
 A pool is split into parts of a few thousand replays. A part is a directory holding:
 
-- `replays.zst`: one zstd frame per replay, one after the other. A frame holds the replay's
-  columns one after the other, each a 1-D array with a value per frame of the game;
-- `replays.npy`: where each replay's zstd frame starts in `replays.zst`, plus its size at the end;
-- `pool.json`: the format version and the columns, in their order, with their dtypes.
+- `replays.zst`: per replay, its frames in blocks of a fixed number of frames (the last one of a
+  replay shorter), and per block one zstd frame per column group, each packed as in a packed
+  split (frames.py): its columns in turn, each wider than a byte as its byte planes;
+- `blocks.npy`: where each of those zstd frames starts in `replays.zst`, plus its size at the end;
+- `replays.npy`: where each replay starts in the part's frames, plus their total at the end;
+- `pool.json`: the format `version`, the `dtype` of a frame's record (every column, sorted, in
+  the dtypes of STORED_TYPE_BY_COLUMN), the column `groups`, `block` size, zstd `level`, and the
+  `codes` of the sticks and shoulders with how much each table grew (see frames.CodeTables).
 
-So a single replay is one read and one decompression, wherever it is in the part. `PoolWriter`
-writes a part, `PoolReader` reads one. `read_mds_part` reads a part in the MDS format of the
-streaming library, which the pools used before; `mds_to_pool.py` converts those.
+The first group holds what the agents read (COMPACT_TYPE_BY_COLUMN), the second the rest, so a
+window for training decodes no more than a packed split's would; a whole replay decodes both.
+Blocks keep a window from decoding its whole replay. So a part costs about 19 bytes a frame
+against 24 for the MDS shards it replaces, and is read in place: no shard is unpacked to disk.
+
+A part is written into `<part>.tmp` and renamed when complete, so a part that exists is complete.
+
+`PoolWriter` writes a part, `PoolReader` reads replays or windows of one, `read_mds_part` reads a
+part in the MDS format of the streaming library, which the pools used before (mds_to_pool.py
+converts those). `PoolView` reads a split straight from the pools: a list of replays of the
+pools, which `write_view` writes (see `open_split` in frames.py).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Iterator, Mapping, Optional
+from typing import Iterator, Mapping, Optional, Sequence
 
 import numpy as np
-import zstandard
+import zstd
+
+from fax.dataprep.frames import (
+    BLOCK,
+    EGOS,
+    EPISODES,
+    LEVEL,
+    CodeTables,
+    Frames,
+    fit,
+    gather,
+    pack_block,
+)
+from fax.utils.schema import (
+    COMPACT_CODES,
+    COMPACT_TYPE_BY_COLUMN,
+    NP_TYPE_BY_COLUMN,
+    STORED_TYPE_BY_COLUMN,
+)
 
 REPLAYS = 'replays.zst'
+BLOCKS = 'blocks.npy'
 OFFSETS = 'replays.npy'
 META = 'pool.json'
-VERSION = 1
-LEVEL = 3  # zstd's default: about as small as the MDS shards, and fast
+VERSION = 2
+VIEW = 'view.json'
+VIEW_REPLAYS = 'view.npy'
 
 
 def is_pool_part(part_dir: Path) -> bool:
-    """Whether `part_dir` is a complete part in this format (`PoolWriter.finish` writes META last)."""
+    """Whether `part_dir` is a complete part in this format (MDS parts have no META)."""
     return (part_dir / META).exists()
+
+
+def _tmp(part_dir: Path) -> Path:
+    return part_dir.with_name(part_dir.name + '.tmp')
 
 
 class PoolWriter:
     """
-    Write replays into a part directory, one dict of equally long 1-D arrays per replay, holding
-    at least the given columns (others are left out).
+    Write replays into a part directory, one dict of equally long 1-D arrays per replay holding
+    every column of NP_TYPE_BY_COLUMN in its dtype. A value that does not fit its stored dtype is
+    refused; one that has no code is appended to its table if `extend` (see frames.CodeTables).
 
-    The frames go into a temporary file that gets its real name in `finish`, which writes the
-    metadata last, so a part with a META file is always complete.
+    Everything goes into `<part>.tmp`, which `finish` renames to the part and `abort` removes; a
+    `<part>.tmp` left by a run that was killed is replaced.
     """
 
-    def __init__(self, part_dir: Path, columns: Mapping[str, np.dtype], threads: int = 0):
-        part_dir.mkdir(parents=True, exist_ok=True)
-        self.part_dir = part_dir
-        self.columns = [(name, np.dtype(columns[name])) for name in sorted(columns)]
-        self.tmp = part_dir / (REPLAYS + '.tmp')
-        self.out: BinaryIO = open(self.tmp, 'wb')
-        self.offsets = [0]
-        self.cctx = zstandard.ZstdCompressor(level=LEVEL, threads=threads)
+    def __init__(self, part_dir: Path, block: int = BLOCK, level: int = LEVEL, extend: bool = True):
+        assert not part_dir.exists(), f'{part_dir} exists'
+        self.part_dir, self.tmp = part_dir, _tmp(part_dir)
+        if self.tmp.exists():
+            shutil.rmtree(self.tmp)
+        self.tmp.mkdir(parents=True)
+        self.dtype = np.dtype(
+            [(name, STORED_TYPE_BY_COLUMN[name]) for name in sorted(NP_TYPE_BY_COLUMN)]
+        )
+        names = list(self.dtype.names or ())
+        compact = [name for name in names if name in COMPACT_TYPE_BY_COLUMN]
+        self.groups = [compact, [name for name in names if name not in COMPACT_TYPE_BY_COLUMN]]
+        self.codes = CodeTables(COMPACT_CODES, extend)
+        self.block, self.level = block, level
+        self.out = open(self.tmp / REPLAYS, 'wb')
+        self.bounds, self.offsets = [0], [0]
 
-    def write(self, replay: Mapping[str, np.ndarray]) -> None:
+    def write(self, replay: Mapping[str, np.ndarray], label: str = '') -> None:
+        """Append a replay; `label` names it when a code table grows or a value does not fit."""
         length = len(replay['frame'])
-        chunks = []
-        for name, dtype in self.columns:
-            column = np.ascontiguousarray(replay[name], dtype=dtype)
+        assert set(replay) == set(NP_TYPE_BY_COLUMN), f'{label}: other columns'
+        rows = np.empty(length, dtype=self.dtype)
+        for name in self.dtype.names or ():
+            column = replay[name]
             assert column.shape == (length,), f'{name} has shape {column.shape}, not ({length},)'
-            assert replay[name].dtype == dtype, f'{name} is {replay[name].dtype}, not {dtype}'
-            chunks.append(column.tobytes())
-        frame = self.cctx.compress(b''.join(chunks))
-        self.out.write(frame)
-        self.offsets.append(self.offsets[-1] + len(frame))
+            assert column.dtype == NP_TYPE_BY_COLUMN[name], f'{name} is {column.dtype}'
+            try:
+                if name in self.codes:
+                    rows[name] = self.codes.encode(name, column, label)
+                else:
+                    rows[name] = fit(name, column, self.dtype[name])
+            except ValueError as e:
+                raise ValueError(f'{label}: {e}') from e
+        for lo in range(0, length, self.block):
+            for group in self.groups:
+                blob = pack_block(rows[group][lo : lo + self.block], self.level)
+                self.out.write(blob)
+                self.bounds.append(self.bounds[-1] + len(blob))
+        self.offsets.append(self.offsets[-1] + length)
 
     def finish(self) -> None:
+        self.close()
+        self.commit()
+
+    def close(self) -> None:
+        """Write the rest of the part into `<part>.tmp`, to be checked there before `commit`."""
         self.out.flush()
         os.fsync(self.out.fileno())
         self.out.close()
-        np.save(self.part_dir / OFFSETS, np.array(self.offsets, dtype=np.int64))
-        os.replace(self.tmp, self.part_dir / REPLAYS)
-        meta = {'version': VERSION, 'columns': [[name, dtype.str] for name, dtype in self.columns]}
-        (self.part_dir / META).write_text(json.dumps(meta) + '\n')
+        np.save(self.tmp / BLOCKS, np.array(self.bounds, dtype=np.int64))
+        np.save(self.tmp / OFFSETS, np.array(self.offsets, dtype=np.int64))
+        meta = {
+            'version': VERSION,
+            'dtype': self.dtype.descr,
+            'groups': self.groups,
+            'block': self.block,
+            'level': self.level,
+        } | self.codes.meta()
+        (self.tmp / META).write_text(json.dumps(meta) + '\n')
+
+    def commit(self) -> None:
+        """Give the closed part its name."""
+        os.replace(self.tmp, self.part_dir)
+
+    def abort(self) -> None:
+        """Stop writing, and leave nothing behind."""
+        if not self.out.closed:
+            self.out.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def __enter__(self) -> PoolWriter:
         return self
@@ -88,56 +166,106 @@ class PoolWriter:
         if exc_type is None:
             self.finish()
         else:
-            self.out.close()
+            self.abort()
 
 
 class PoolReader:
-    """Read the replays of a part by their position in it: `reader[pos]` is a dict of columns."""
+    """
+    Read a part: `reader[pos]` is a whole replay as written (every column in the dtype of
+    NP_TYPE_BY_COLUMN), `reader.read(pos, start, n, names)` some columns of a window of it, as
+    stored (codes still codes) unless `decode`.
+    """
 
     def __init__(self, part_dir: Path):
         assert is_pool_part(part_dir), f'{part_dir} is not a pool part (maybe still MDS?)'
+        self.part_dir = part_dir
         meta = json.loads((part_dir / META).read_text())
         assert meta['version'] == VERSION, f'{part_dir} has pool format {meta["version"]}'
-        self.columns = [(name, np.dtype(dtype)) for name, dtype in meta['columns']]
-        self.row_bytes = sum(dtype.itemsize for _, dtype in self.columns)
+        self.dtype = np.dtype([tuple(field) for field in meta['dtype']])
+        self.groups = [
+            np.dtype([(name, self.dtype[name]) for name in group]) for group in meta['groups']
+        ]
+        self.group_of = {name: g for g, group in enumerate(meta['groups']) for name in group}
+        self.codes = {name: np.array(v, np.float32) for name, v in meta.get('codes', {}).items()}
+        self.block = meta['block']
+        self.data = np.memmap(part_dir / REPLAYS, dtype=np.uint8, mode='r')
+        self.bounds = np.load(part_dir / BLOCKS)
         self.offsets = np.load(part_dir / OFFSETS)
-        self.file: BinaryIO = open(part_dir / REPLAYS, 'rb')
-        size = os.fstat(self.file.fileno()).st_size
-        assert self.offsets[-1] == size, f'{part_dir}: {OFFSETS} and {REPLAYS} disagree'
-        self.dctx = zstandard.ZstdDecompressor()
+        assert self.bounds[-1] == len(self.data), f'{part_dir}: {BLOCKS} and {REPLAYS} disagree'
+        # where each replay's blocks start among the part's blocks
+        n_blocks = -(-np.diff(self.offsets) // self.block)
+        self.first_block = np.concatenate([[0], np.cumsum(n_blocks)])
+        assert len(self.bounds) - 1 == self.first_block[-1] * len(self.groups), f'{part_dir}?'
+        self.layouts: dict[tuple[str, ...], list] = {}
 
     def __len__(self) -> int:
         return len(self.offsets) - 1
 
-    def __getitem__(self, pos: int) -> dict[str, np.ndarray]:
+    def length(self, pos: int) -> int:
+        return int(self.offsets[pos + 1] - self.offsets[pos])
+
+    def read(
+        self,
+        pos: int,
+        start: int = 0,
+        n: Optional[int] = None,
+        names: Optional[Sequence[str]] = None,
+        decode: bool = False,
+    ) -> dict[str, np.ndarray]:
+        """Frames start..start + n of replay `pos` (all by default), columns `names` (all)."""
         if not 0 <= pos < len(self):
             raise IndexError(f'replay {pos} of a part with {len(self)}')
-        start, end = int(self.offsets[pos]), int(self.offsets[pos + 1])
-        self.file.seek(start)
-        raw = self.dctx.decompress(self.file.read(end - start))
-        length, rest = divmod(len(raw), self.row_bytes)
-        assert rest == 0, f'replay {pos} has {len(raw)} bytes, not a whole number of frames'
-        replay, offset = {}, 0
-        for name, dtype in self.columns:
-            replay[name] = np.frombuffer(raw, dtype=dtype, count=length, offset=offset)
-            offset += length * dtype.itemsize
-        return replay
+        length = self.length(pos)
+        n = length - start if n is None else n
+        assert 0 <= start and 0 < n and start + n <= length, f'{start} + {n} is past {length}'
+        names = tuple(self.dtype.names or ()) if names is None else tuple(names)
+        out: dict[str, np.ndarray] = {}
+        for g, wanted, dtype in self._layout(names):
+            group = self.groups[g]
+            parts = []
+            for b in range(start // self.block, (start + n - 1) // self.block + 1):
+                m = min(self.block, length - b * self.block)
+                lo, hi = max(start - b * self.block, 0), min(start + n - b * self.block, m)
+                k = (int(self.first_block[pos]) + b) * len(self.groups) + g
+                raw = np.frombuffer(
+                    zstd.decompress(self.data[self.bounds[k] : self.bounds[k + 1]]), np.uint8
+                )
+                assert len(raw) == m * group.itemsize, f'{self.part_dir}: block {k} is off'
+                parts.append(raw[gather(group, m, lo, hi, wanted)])
+            rows = (parts[0] if len(parts) == 1 else np.concatenate(parts)).view(dtype)
+            for name in wanted:
+                out[name] = rows[name].reshape(-1)
+        if decode:
+            for name in out:
+                if name in self.codes:
+                    out[name] = self.codes[name][out[name]]
+        return {name: out[name] for name in names}
+
+    def _layout(self, names: tuple[str, ...]) -> list[tuple[int, tuple[str, ...], np.dtype]]:
+        """Per group that holds some of `names`: its index, those names, and their dtype."""
+        if names not in self.layouts:
+            self.layouts[names] = [
+                (g, wanted, np.dtype([(name, group[name]) for name in wanted]))
+                for g, group in enumerate(self.groups)
+                if (wanted := tuple(name for name in group.names or () if name in names))
+            ]
+        return self.layouts[names]
+
+    def __getitem__(self, pos: int) -> dict[str, np.ndarray]:
+        replay = self.read(pos, decode=True)
+        return {
+            name: column
+            if column.dtype == NP_TYPE_BY_COLUMN[name]
+            else column.astype(NP_TYPE_BY_COLUMN[name])
+            for name, column in replay.items()
+        }
 
     def __iter__(self) -> Iterator[dict[str, np.ndarray]]:
         for pos in range(len(self)):
             yield self[pos]
 
-    def close(self) -> None:
-        self.file.close()
 
-    def __enter__(self) -> PoolReader:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
-
-
-# the MDS encodings of 1-D numpy arrays: the type of the shape's numbers, and of the values
+# the MDS encodings of 1-D numpy arrays: the type of the shape's numbers
 _MDS_SHAPE_DTYPES = {0: np.uint8, 1: np.uint16, 2: np.uint32, 3: np.uint64}
 
 
@@ -146,15 +274,13 @@ def read_mds_part(part_dir: Path) -> Iterator[dict[str, np.ndarray]]:
     The replays of a part in the streaming library's MDS format, in order, as dicts of columns.
 
     Only what the pools used: zstd-compressed shards of 1-D arrays of a fixed dtype ('ndarray:
-    <dtype>'). A shard is read whole: up to 2 GiB of memory per shard.
+    <dtype>'). A shard is decompressed whole, in memory: about 2 GiB.
     """
     index = json.loads((part_dir / 'index.json').read_text())
-    dctx = zstandard.ZstdDecompressor()
     for shard in index['shards']:
         assert shard['format'] == 'mds' and shard['version'] == 2, f'{part_dir}: {shard["format"]}'
         assert shard['compression'] == 'zstd', f'{part_dir}: compression {shard["compression"]}'
-        with open(part_dir / shard['zip_data']['basename'], 'rb') as f:
-            data = dctx.stream_reader(f).readall()
+        data = zstd.decompress((part_dir / shard['zip_data']['basename']).read_bytes())
         assert len(data) == shard['raw_data']['bytes'], f'{part_dir}: shard is cut short'
         names = shard['column_names']
         dtypes = []
@@ -184,3 +310,62 @@ def read_mds_part(part_dir: Path) -> Iterator[dict[str, np.ndarray]]:
                 pos += size
             assert pos == len(sample), f'{part_dir}: sample {i} has bytes left over'
             yield replay
+        del view, bounds, data
+
+
+def write_view(
+    split_dir: Path, pool_dir: Path, replays: Sequence[tuple[str, int, int]], columns: str
+) -> None:
+    """
+    Write a split that is a view of the pools (see PoolView): its `replays` as (pool part,
+    position in it, egos: 0 unless FvA), in order; its `columns` 'compact' or 'all'.
+    """
+    assert columns in ('compact', 'all'), columns
+    split_dir.mkdir(parents=True, exist_ok=True)
+    parts = sorted({part for part, _, _ in replays})
+    index = {part: i for i, part in enumerate(parts)}
+    entries = np.array([(index[part], pos) for part, pos, _ in replays], dtype=np.int64)
+    lengths = {part: np.diff(np.load(pool_dir / part / OFFSETS)) for part in parts}
+    episodes = np.concatenate(
+        [[0], np.cumsum([lengths[part][pos] for part, pos, _ in replays])]
+    ).astype(np.int64)
+    np.save(split_dir / VIEW_REPLAYS, entries)
+    np.save(split_dir / EPISODES, episodes)
+    if any(egos for _, _, egos in replays):
+        np.save(split_dir / EGOS, np.array([egos for _, _, egos in replays], dtype=np.uint8))
+    meta = {'pool': str(pool_dir.resolve()), 'parts': parts, 'columns': columns}
+    (split_dir / VIEW).write_text(json.dumps(meta) + '\n')
+
+
+class PoolView(Frames):
+    """
+    A split read straight from the pools (see `write_view`): its frames are its replays' frames
+    one after the other, as in any split, and a window decodes only the blocks and column group it
+    needs. Codes come out as the values they stand for, so `codes` is empty.
+    """
+
+    def __init__(self, split_dir: Path):
+        meta = json.loads((split_dir / VIEW).read_text())
+        self.pool, self.parts = Path(meta['pool']), meta['parts']
+        self.entries = np.load(split_dir / VIEW_REPLAYS)
+        self.offsets = np.load(split_dir / EPISODES)
+        assert len(self.offsets) == len(self.entries) + 1, f'{split_dir}: {EPISODES} is off'
+        names = COMPACT_TYPE_BY_COLUMN if meta['columns'] == 'compact' else NP_TYPE_BY_COLUMN
+        self.names = tuple(sorted(names))
+        self.dtype = np.dtype([(name, STORED_TYPE_BY_COLUMN[name]) for name in self.names])
+        self.codes = {}
+        self.meta = meta
+        # opened on first use, in each loader worker
+        self.readers: dict[int, PoolReader] = {}
+
+    def __len__(self) -> int:
+        return int(self.offsets[-1])
+
+    def read(self, start: int, n: int) -> dict[str, np.ndarray]:
+        i = int(np.searchsorted(self.offsets, start, side='right')) - 1
+        lo = start - int(self.offsets[i])
+        assert lo + n <= self.offsets[i + 1] - self.offsets[i], 'a window crosses replays'
+        part, pos = (int(x) for x in self.entries[i])
+        if part not in self.readers:
+            self.readers[part] = PoolReader(self.pool / self.parts[part])
+        return self.readers[part].read(pos, lo, n, self.names, decode=True)
