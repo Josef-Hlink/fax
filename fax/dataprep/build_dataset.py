@@ -15,6 +15,7 @@ import json
 import sys
 import tempfile
 from collections import defaultdict
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
@@ -172,27 +173,33 @@ def _write_splits(
         for r in replays:
             wanted[r['pool_part']].append((r['pool_pos'], split, r.get('egos', 0)))
     codes, block = (COMPACT_CODES, BLOCK) if compact else ({}, 0)
-    writers = {
-        split: FramesWriter(mds_dir / name / split, columns, codes, block, workers=4)
-        for split in splits
-    }
     egos: Dict[str, List[int]] = defaultdict(list)
-    for part in tqdm(sorted(wanted), desc=f'Building {name}'):
-        # unpack in a scratch directory, not in the pool
-        with tempfile.TemporaryDirectory(dir=mds_dir, prefix='fax-build-') as cache:
-            pool = StreamingDataset(
-                remote=(mds_dir / POOL_DIR / part).as_posix(),
-                local=cache,
-                shuffle=False,
-                batch_size=1,
+    # leaving the stack finishes the writers, or if anything failed removes their frames
+    with ExitStack() as stack:
+        writers = {
+            split: stack.enter_context(
+                FramesWriter(mds_dir / name / split, columns, codes, block, workers=4)
             )
-            for pos, split, ego in sorted(wanted[part]):
-                sample = pool[pos]
-                writers[split].write({column: sample[column] for column in columns})
-                egos[split].append(ego)
-            del pool
-    for split, writer in writers.items():
-        writer.finish()
+            for split in splits
+        }
+        for part in tqdm(sorted(wanted), desc=f'Building {name}'):
+            # unpack in a scratch directory, not in the pool
+            with tempfile.TemporaryDirectory(dir=mds_dir, prefix='fax-build-') as cache:
+                pool = StreamingDataset(
+                    remote=(mds_dir / POOL_DIR / part).as_posix(),
+                    local=cache,
+                    shuffle=False,
+                    batch_size=1,
+                )
+                for pos, split, ego in sorted(wanted[part]):
+                    sample = pool[pos]
+                    try:
+                        writers[split].write({column: sample[column] for column in columns})
+                    except ValueError as e:
+                        raise ValueError(f'{part}, replay {pos}: {e}') from e
+                    egos[split].append(ego)
+                del pool
+    for split in splits:
         if any(egos[split]):
             np.save(mds_dir / name / split / EGOS, np.array(egos[split], dtype=np.int8))
         logger.info(f'Wrote {len(splits[split])} replays to {mds_dir / name / split}')
