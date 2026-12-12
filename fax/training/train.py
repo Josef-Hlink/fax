@@ -14,12 +14,11 @@ import random
 import re
 import shutil
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import attr
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
 from tensordict import TensorDict
@@ -187,8 +186,7 @@ class Trainer(torch.nn.Module):
         torch.backends.cudnn.allow_tf32 = cfg.training.precision != 'fp32'
         if cuda and cfg.training.compile:
             # in place, so the weights keep their names in state_dict
-            for block in cast(nn.ModuleList, self.model.transformer['h']):
-                block.compile()
+            self.model.compile()
 
         lr, wd, b1, b2 = map(lambda x: getattr(cfg.optim, x), ['lr', 'wd', 'b1', 'b2'])
         self.optimizer = AdamW(
