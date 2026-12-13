@@ -12,6 +12,7 @@ hit before having been free (not in hitstun, grabbed, down or teching) for 45 fr
 
 import argparse
 import json
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -22,6 +23,7 @@ from peppi_py import read_slippi
 
 COMBO_RESET_FRAMES = 45
 MULTI_HIT_FRAMES = 25
+PRE_ROLL_FRAMES = 90  # how much of a clip comes before the first hit
 # x of the ledges, by slippi stage id
 STAGE_EDGE = {2: 63.35, 3: 87.75, 8: 56.0, 28: 77.27, 31: 68.4, 32: 85.57}
 MOVE_NAMES = {
@@ -73,6 +75,7 @@ class Highlight:
     kill: bool = False
     moves: List[str] = attr.Factory(list)
     text: str = ''
+    costumes: List[int] = attr.Factory(list)  # of port 0 and 1, to caption each in its colour
 
 
 def _player_arrays(port: Any) -> Dict[str, np.ndarray]:
@@ -98,16 +101,57 @@ def _compromised(state: np.ndarray) -> np.ndarray:
     )
 
 
-def find_highlights(file: Path) -> List[Highlight]:
-    """All highlights of both players in one replay."""
+def strings(attacker: Dict[str, np.ndarray], victim: Dict[str, np.ndarray]) -> List[List[int]]:
+    """
+    The frames of every hit of `attacker` on `victim`, grouped into strings: one string goes on
+    for as long as the victim keeps getting hit before having been free for 45 frames. Every
+    string is an opening; most are a single hit.
+    """
+    hit_frames = np.flatnonzero(np.diff(victim['percent']) > 0) + 1
+    compromised = _compromised(victim['state'])
+    combos: List[List[int]] = []
+    for frame in hit_frames:
+        last_busy = -10_000
+        if combos:
+            busy = np.flatnonzero(compromised[combos[-1][-1] : frame]) + combos[-1][-1]
+            last_busy = int(busy[-1]) if len(busy) else combos[-1][-1]
+        if not combos or frame - last_busy > COMBO_RESET_FRAMES:
+            combos.append([])
+        combos[-1].append(int(frame))
+    return combos
+
+
+def move_names(attacker: Dict[str, np.ndarray], hits: List[int]) -> List[str]:
+    """The moves of a string; a throw or multi-hit move adds damage several times, counts once."""
+    moves: List[str] = []
+    previous = -MULTI_HIT_FRAMES
+    for f in hits:
+        move = MOVE_NAMES.get(int(attacker['last_attack'][f]), 'hit')
+        if not (moves and move == moves[-1] and f - previous <= MULTI_HIT_FRAMES):
+            moves.append(move)
+        previous = f
+    return moves
+
+
+def read_game(file: Path) -> Optional[Any]:
+    """The replay, or None when it cannot be read or is not a 1 vs 1."""
     try:
         game = read_slippi(file.as_posix())
     except Exception as e:
         logger.debug(f'Skipping {file.name}: {e}')
-        return []
+        return None
     if game.frames is None or len(game.frames.ports) != 2:
+        return None
+    return game
+
+
+def find_highlights(file: Path) -> List[Highlight]:
+    """All highlights of both players in one replay."""
+    game = read_game(file)
+    if game is None:
         return []
     players = [_player_arrays(port) for port in game.frames.ports]
+    costumes = [int(p.costume) for p in game.start.players]
     n_frames = len(players[0]['percent'])
     edge = STAGE_EDGE.get(int(game.start.stage), 68.4)
 
@@ -119,17 +163,7 @@ def find_highlights(file: Path) -> List[Highlight]:
         compromised = _compromised(victim['state'])
         offstage = (np.abs(victim['x']) > edge) | (victim['y'] < -5)
         spawn_frames = np.concatenate([[0], death_frames])
-
-        # group the hits into combos
-        combos: List[List[int]] = []
-        last_busy = -10_000
-        for frame in hit_frames:
-            if combos:
-                busy = np.flatnonzero(compromised[combos[-1][-1] : frame]) + combos[-1][-1]
-                last_busy = int(busy[-1]) if len(busy) else combos[-1][-1]
-            if not combos or frame - last_busy > COMBO_RESET_FRAMES:
-                combos.append([])
-            combos[-1].append(int(frame))
+        combos = strings(attacker, victim)
 
         for hits in combos:
             start, last_hit = hits[0], hits[-1]
@@ -145,14 +179,7 @@ def find_highlights(file: Path) -> List[Highlight]:
             start_percent = float(victim['percent'][start - 1])
             end_percent = float(victim['percent'][last_hit])
             damage = end_percent - start_percent
-            # a throw or a multi-hit move adds damage several times; count it as one hit
-            moves: List[str] = []
-            previous = -MULTI_HIT_FRAMES
-            for f in hits:
-                move = MOVE_NAMES.get(int(attacker['last_attack'][f]), 'hit')
-                if not (moves and move == moves[-1] and f - previous <= MULTI_HIT_FRAMES):
-                    moves.append(move)
-                previous = f
+            moves = move_names(attacker, hits)
             n_hits = len(moves)
             since_spawn = start - int(spawn_frames[spawn_frames <= start][-1])
             hit_offstage = bool(offstage[last_hit])
@@ -179,7 +206,7 @@ def find_highlights(file: Path) -> List[Highlight]:
                     kind=kind,
                     file=file.as_posix(),
                     attacker=a,
-                    start_frame=max(0, start - 150),
+                    start_frame=max(0, start - PRE_ROLL_FRAMES),
                     first_hit_frame=start,
                     end_frame=min(n_frames - 1, end),
                     score=round(float(score), 1),
@@ -189,7 +216,9 @@ def find_highlights(file: Path) -> List[Highlight]:
                     end_percent=round(end_percent, 1),
                     kill=kill,
                     moves=moves,
-                    text=f'{n_hits} hits, {damage:.0f}%{ending}: ' + ', '.join(moves[-6:]),
+                    text=f'{n_hits} hit{"s" * (n_hits != 1)}, {damage:.0f}%{ending}: '
+                    + ', '.join(moves[-6:]),
+                    costumes=costumes,
                 )
             )
 
@@ -208,6 +237,7 @@ def find_highlights(file: Path) -> List[Highlight]:
                         score=round(20 + max(0.0, 60 - percent), 1),
                         end_percent=round(percent, 1),
                         text=f'dies untouched at {percent:.0f}%',
+                        costumes=costumes,
                     )
                 )
     return highlights
@@ -218,12 +248,14 @@ if __name__ == '__main__':
     parser.add_argument('replays', type=Path, help='Directory with .slp files (searched in depth).')
     parser.add_argument('--out', type=Path, default=None, help='JSON file to write to.')
     parser.add_argument('--top', type=int, default=20, help='How many to print per kind.')
+    parser.add_argument('--n-workers', type=int, default=8, help='Replays to read at once.')
     args = parser.parse_args()
 
     found: List[Highlight] = []
     files = sorted(args.replays.glob('**/*.slp'))
-    for file in files:
-        found.extend(find_highlights(file))
+    with ProcessPoolExecutor(args.n_workers) as pool:
+        for of_file in pool.map(find_highlights, files, chunksize=8):
+            found.extend(of_file)
     found.sort(key=lambda h: -h.score)
     logger.info(f'{len(found)} highlights in {len(files)} replays')
     for kind in sorted({h.kind for h in found}):
