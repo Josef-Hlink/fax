@@ -46,22 +46,29 @@ def load_dataset_stats(path: Path) -> Dict[str, FeatureStats]:
     return {feature: FeatureStats(**stats) for feature, stats in data.items()}
 
 
-def calculate_dataset_stats(path: Path) -> None:
+def calculate_dataset_stats(path: Path, max_replays: int = 0, seed: int = 0) -> None:
     """Calculate and save statistics for each feature in a dataset split to a JSON.
     Args:
         path (Path): Path of the split directory (either train or val).
+        max_replays (int): If more than 0 and the split has more replays, use a fixed random
+            subset of this many (seeded by `seed`). Means and stds come out within 1% of the
+            full ones, but min and max miss rare extremes, and percent is scaled by them: fine
+            for a quick look, not for the stats a model trains with.
     Returns:
         None, saves stats to stats.json in the given directory (alongside frames.bin).
     """
     frames, offsets = open_split(path)
     names = frames.names
+    replays = np.arange(len(offsets) - 1)
+    if 0 < max_replays < len(replays):
+        replays = np.sort(np.random.default_rng(seed).choice(replays, max_replays, replace=False))
+        logger.info(f'Using {max_replays} of {len(offsets) - 1} replays (seed {seed})')
     statistics = {}
     logger.info(f'Starting statistics calculation for dataset at {path}')
 
     # replay by replay, as the running update below always went; a replay's rows are one read
-    for start, end in tqdm(
-        zip(offsets[:-1], offsets[1:]), total=len(offsets) - 1, desc='Calculating statistics'
-    ):
+    for i in tqdm(replays, desc='Calculating statistics'):
+        start, end = int(offsets[i]), int(offsets[i + 1])
         rows = frames.read(start, end - start)
         for field_name in names:
             field_data = np.ascontiguousarray(widen(rows[field_name], frames.codes.get(field_name)))
@@ -113,17 +120,25 @@ if __name__ == '__main__':
     parser.add_argument(
         '--buckets',
         nargs='+',
-        choices=['nofox', 'onefox', 'twofox'],
+        choices=['nofox', 'onefox', 'twofox', 'fva', 'xva'],
         default=['nofox', 'onefox', 'twofox'],
-        help='Buckets to calculate stats for.',
+        help='Buckets (or sets) to calculate stats for.',
     )
+    parser.add_argument(
+        '--max-replays',
+        type=int,
+        default=0,
+        help='Use a fixed random subset of at most this many replays per split (0: all); its '
+        'min and max miss rare extremes, so not for training stats.',
+    )
+    parser.add_argument('--splits', nargs='+', default=['train', 'val'], choices=['train', 'val'])
     args = parser.parse_args()
     cfg = parse_args(args, __file__)
 
     mds_path = cfg.paths.mds.expanduser()
     for bucket in args.buckets:
-        for split in ['train', 'val']:
-            calculate_dataset_stats(mds_path / bucket / split)
+        for split in args.splits:
+            calculate_dataset_stats(mds_path / bucket / split, args.max_replays, cfg.base.seed)
             dataset_stats = load_dataset_stats(mds_path / bucket / split)
             logger.debug(f'Stats for {bucket}/{split}:')
             for feature, stats in dataset_stats.items():
