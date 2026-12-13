@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Keep training an imitation agent with reinforcement learning: PPO, from games it plays against
+itself and against frozen opponents (anchors), on emulators that never stop.
+
+One process per emulator plays and preprocesses, as in eval (fax/eval/run_eval.py); one process
+on the GPU picks the inputs of every player each frame and, every `rollout` frames, learns
+from what the learner's players did:
+
+- the reward of a frame is +1 for a stock taken, -1 for a stock lost, and 0.01 per percent of
+  damage dealt minus taken; returns are discounted per frame (gamma) with GAE (lambda)
+- a value network, a copy of the agent's transformer with a head of its own, learns the
+  returns; until `value-warmup` iterations have passed, only it learns
+- the policy learns with PPO's clipped objective; the log-probabilities are recomputed on the
+  same windows the update sees, so the old and new policy are compared in like contexts
+
+The emulators wait while it learns (their input is blocking), so no frame is played by an
+out-of-date policy. Workers [0, n_self) play the learner against itself, both players
+learning; the others play it against the anchors in turn, the learner in port 1 or 2.
+
+Weights are saved every `save-every` iterations in data/weights/<name>/ as <name>-i<iter>.pth
+with their model config and stats, so run_eval plays them (--p1-type <name> --p1-run ...).
+`touch jdh/stop-rl` (or Ctrl-C) ends the run after the iteration under way, saving first.
+"""
+
+import argparse
+import json
+import random
+import shutil
+import time
+import traceback
+from collections import deque
+from multiprocessing.synchronize import Event as EventType
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import attr
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+import torch.nn as nn
+import torch.nn.functional as F
+from loguru import logger
+from tensordict import TensorDict
+
+from fax.config import CFG, get_cfg_defaults, setup_logger, with_model_cfg
+from fax.eval.run_eval import mock_framedata_as_tensordict, pad_gamestate, share_and_pin_memory
+from fax.model import Model
+from fax.processing.preprocessor import Preprocessor
+from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
+from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
+
+HEADS = ('c_stick', 'main_stick', 'buttons', 'shoulder')  # in the order they are decoded
+STOCK_REWARD = 1.0
+DAMAGE_REWARD = 0.01  # per percent
+# what the emulator process tells the learner of every frame: stocks and percent of p1 and p2
+INFO = ('p1_stock', 'p1_percent', 'p2_stock', 'p2_percent')
+
+
+@attr.s(auto_attribs=True)
+class RLConfig:
+    name: str
+    start: str  # run name of the agent to start from
+    anchors: List[str]  # run names of the frozen opponents; the start agent is always one
+    n_workers: int = 10
+    n_self: int = 5
+    rollout: int = 2048  # frames per player per iteration
+    lr: float = 1e-5
+    value_lr: float = 1e-4
+    epochs: int = 2
+    minibatch: int = 16  # windows
+    clip: float = 0.2
+    entropy: float = 0.0
+    gamma: float = 0.999
+    lam: float = 0.98
+    value_warmup: int = 5
+    save_every: int = 10
+    max_iters: int = 1_000_000
+    wandb: bool = False
+    seed: int = 0
+
+
+# ------------------------------------------------------------------------------------------
+# networks
+
+
+class ValueNet(nn.Module):
+    """The agent's transformer, copied, with a head that predicts the return."""
+
+    def __init__(self, model: Model) -> None:
+        super().__init__()
+        self.body = model
+        d = model.n_embd
+        self.head = nn.Sequential(
+            nn.LayerNorm(d), nn.Linear(d, d // 2), nn.GELU(), nn.Linear(d // 2, 1)
+        )
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+
+    def forward(self, inputs: TensorDict) -> torch.Tensor:
+        return self.head(features(self.body, inputs)).squeeze(-1)
+
+
+def features(model: Model, inputs: TensorDict) -> torch.Tensor:
+    """The transformer's output for every frame, before the heads (as Model.forward)."""
+    x = model._embed_inputs(inputs)
+    x = model.transformer['proj_down'](x)
+    for block in model.transformer['h']:
+        x = block(x)
+    return model.transformer['ln_f'](x)
+
+
+def log_probs(
+    model: Model, inputs: TensorDict, actions: TensorDict
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Log-probability of the actions taken and the entropy of the policy, per frame. Every head
+    is conditioned on the presses of the heads before it, as when playing.
+    """
+    logits = model(inputs, actions)
+    logp = torch.zeros(logits.batch_size, device=inputs['gamestate'].device)
+    entropy = torch.zeros_like(logp)
+    for head in HEADS:
+        lp = F.log_softmax(logits[head].float(), dim=-1)
+        logp = logp + (lp * actions[head]).sum(-1)
+        entropy = entropy - (lp.exp() * lp).sum(-1)
+    return logp, entropy
+
+
+def load_agent(cfg: CFG, run: str, device: torch.device) -> Tuple[Model, Path, CFG]:
+    weights = cfg.paths.weights / run / f'{run}.pth'
+    stats = weights.with_suffix('.stats.json')
+    agent_cfg = with_model_cfg(cfg, weights)
+    model = Model(Preprocessor(agent_cfg, stats), agent_cfg)
+    model.load_state_dict(torch.load(weights, map_location='cpu'))
+    return model.to(device), weights, agent_cfg
+
+
+# ------------------------------------------------------------------------------------------
+# emulator processes
+
+
+def emulator_worker(
+    cfg: CFG,
+    rank: int,
+    port: int,
+    matchup: Matchup,
+    replay_dir: Path,
+    preprocessors: Tuple[Preprocessor, Preprocessor],
+    shared_input: TensorDict,
+    shared_output: TensorDict,
+    shared_info: torch.Tensor,
+    input_ready: EventType,
+    output_ready: EventType,
+    new_game: EventType,
+    stop: EventType,
+) -> None:
+    """
+    Plays games without end: both players are agents, port 1 reads row `rank` of the shared
+    buffers and port 2 row `n_workers + rank`. As run_eval's cpu_worker, plus the stocks and
+    percents for the reward.
+    """
+    n_workers = cfg.eval.n_workers
+    setup_logger(Path(cfg.paths.logs) / 'selfplay.log')
+    with logger.contextualize(rank=rank):
+        manager = EmulatorManager(
+            udp_port=port,
+            player='p1',
+            emulator_path=cfg.paths.exe,
+            replay_dir=replay_dir,
+            opponent_cpu_level=0,
+            matchup=matchup,
+            enable_ffw=False,
+            max_steps=1_000_000_000,
+        )
+        try:
+            games = manager.run_game(cfg.paths.iso)
+            gamestate = next(games)
+            for _ in range(preprocessors[0].eval_warmup_frames):
+                gamestate = next(games)
+            prev_frame = gamestate.frame
+            while gamestate is not None and not stop.is_set():
+                if gamestate.frame < prev_frame:
+                    new_game.set()
+                prev_frame = gamestate.frame
+                td = extract_eval_gamestate_as_tensordict(gamestate)
+                for seat, (player, pre) in enumerate(zip(('p1', 'p2'), preprocessors)):
+                    row = seat * n_workers + rank
+                    inputs = pre.preprocess_inputs(td, player)
+                    shared_input[row].update_(pad_gamestate(inputs[-1], shared_input[row]))
+                shared_info[rank] = torch.tensor([float(td[k][-1]) for k in INFO])
+                input_ready.set()
+                while not output_ready.is_set() and not stop.is_set():
+                    time.sleep(0.0001)
+                if stop.is_set():
+                    break
+                presses = [
+                    pre.postprocess_preds(shared_output[seat * n_workers + rank].clone(), 1.0)
+                    for seat, pre in enumerate(preprocessors)
+                ]
+                output_ready.clear()
+                gamestate = games.send((presses[0], presses[1]))
+        except StopIteration:
+            logger.warning(f'emulator {rank}: the game loop ended')
+        except Exception as e:
+            logger.error(f'emulator {rank}: {e}\n{"".join(traceback.format_tb(e.__traceback__))}')
+        finally:
+            input_ready.set()
+            stop.set()
+
+
+# ------------------------------------------------------------------------------------------
+# learning
+
+
+def rewards_and_dones(
+    info: torch.Tensor, game: torch.Tensor, seat: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Reward of every frame for the player in `seat`, from the stocks and percents of a worker
+    (T, 4), and whether the frame is the last of its game. A frame's reward is what changed
+    between it and the next frame of the same game.
+    """
+    ego, opp = (0, 2) if seat == 0 else (2, 0)
+    same = game[1:] == game[:-1]
+    d_stock = (info[1:] - info[:-1]) * same[:, None]
+    taken = (-d_stock[:, opp]).clamp(min=0)
+    lost = (-d_stock[:, ego]).clamp(min=0)
+    # percent drops to 0 when a stock is lost: only the rises count
+    dealt = d_stock[:, opp + 1].clamp(min=0)
+    received = d_stock[:, ego + 1].clamp(min=0)
+    r = STOCK_REWARD * (taken - lost) + DAMAGE_REWARD * (dealt - received)
+    rewards = torch.cat([r, r.new_zeros(1)])
+    dones = torch.cat([~same, same.new_zeros(1)])
+    return rewards, dones
+
+
+def gae(rewards: torch.Tensor, values: torch.Tensor, dones: torch.Tensor, gamma: float, lam: float):
+    """Advantages and returns of one player's frames; the last frame bootstraps on itself."""
+    T = len(rewards)
+    adv = torch.zeros_like(values)
+    last = 0.0
+    next_value = values[-1]
+    for t in reversed(range(T)):
+        nonterminal = 0.0 if dones[t] else 1.0
+        delta = rewards[t] + gamma * next_value * nonterminal - values[t]
+        last = delta + gamma * lam * nonterminal * last
+        adv[t] = last
+        next_value = values[t]
+    return adv, adv + values
+
+
+def windows(
+    game: torch.Tensor, n_context: int, seq_len: int, stride: int
+) -> List[Tuple[int, int, int]]:
+    """
+    Windows over one player's frames (the first `n_context` are context from the iteration
+    before), as (start, first_scored, end): the frames [first_scored, end) are scored, each
+    exactly once, with up to seq_len frames before it of the same game as context, about what
+    the agent saw when it played them.
+    """
+    out = []
+    T = len(game)
+    t = n_context
+    while t < T:
+        end = min(t + stride, T)
+        # no window spans two games
+        later = torch.nonzero(game[t:end] != game[t]).flatten()
+        if len(later):
+            end = t + int(later[0])
+        start = max(0, end - seq_len)
+        earlier = torch.nonzero(game[start:t] != game[t]).flatten()
+        if len(earlier):
+            start = start + int(earlier[-1]) + 1
+        out.append((start, t, end))
+        t = end
+    return out
+
+
+class Learner:
+    def __init__(self, rl: RLConfig, cfg: CFG, device: torch.device) -> None:
+        self.rl, self.cfg, self.device = rl, cfg, device
+        self.policy, self.start_weights, self.agent_cfg = load_agent(cfg, rl.start, device)
+        value_body, _, _ = load_agent(cfg, rl.start, device)
+        self.value = ValueNet(value_body).to(device)
+        self.opt = torch.optim.AdamW(self.policy.parameters(), lr=rl.lr, weight_decay=0.0)
+        self.value_opt = torch.optim.AdamW(
+            self.value.parameters(), lr=rl.value_lr, weight_decay=0.0
+        )
+        self.seq_len = self.agent_cfg.model.seq_len
+        self.iteration = 0
+        self.run_dir = cfg.paths.weights / rl.name
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        # what run_eval reads of a run: its matchup, the start agent's
+        start_info = json.loads((self.start_weights.parent / 'run.json').read_text())
+        info = {'name': rl.name, 'matchup': start_info['matchup'], 'rl': attr.asdict(rl)}
+        (self.run_dir / 'run.json').write_text(json.dumps(info, indent=1))
+
+    def autocast(self):
+        return torch.autocast('cuda', dtype=torch.bfloat16)
+
+    def batch(
+        self, inputs: TensorDict, actions: TensorDict, items: List[Tuple[int, int, int, int]]
+    ):
+        """Windows of several players padded to one length, with a mask of the scored frames."""
+        L = max(end - start for _, start, _, end in items)
+        rows_in, rows_act, masks, index = [], [], [], []
+        for row, start, first, end in items:
+            n = end - start
+            pad = L - n
+            x = inputs[row, start:end]
+            a = actions[row, start:end]
+            if pad:
+                x = torch.cat([x, x[-1:].expand(pad)], dim=0)  # padding comes after: causal
+                a = torch.cat([a, a[-1:].expand(pad)], dim=0)
+            m = torch.zeros(L, dtype=torch.bool, device=self.device)
+            m[first - start : n] = True
+            rows_in.append(x)
+            rows_act.append(a)
+            masks.append(m)
+            index.append((row, first, end))
+        return torch.stack(rows_in), torch.stack(rows_act), torch.stack(masks), index
+
+    def update(
+        self, inputs: TensorDict, actions: TensorDict, rewards, dones, game, n_context
+    ) -> Dict[str, float]:
+        """One PPO update from the players' frames: inputs and actions (R, T), rewards (R, T)."""
+        rl = self.rl
+        R, T = rewards.shape
+        items = [
+            (r, s, f, e)
+            for r in range(R)
+            for s, f, e in windows(game[r], n_context[r], self.seq_len, self.seq_len // 2)
+        ]
+        # values and old log-probabilities of every scored frame
+        values = torch.zeros(R, T, device=self.device)
+        old_logp = torch.zeros(R, T, device=self.device)
+        self.policy.eval()
+        self.value.eval()
+        with torch.no_grad(), self.autocast():
+            for i in range(0, len(items), rl.minibatch * 2):
+                x, a, m, index = self.batch(inputs, actions, items[i : i + rl.minibatch * 2])
+                v = self.value(x).float()
+                lp, _ = log_probs(self.policy, x, a)
+                for b, (row, first, end) in enumerate(index):
+                    sel = m[b]
+                    values[row, first:end] = v[b][sel]
+                    old_logp[row, first:end] = lp[b][sel].float()
+        adv = torch.zeros_like(values)
+        returns = torch.zeros_like(values)
+        for r in range(R):
+            n = n_context[r]
+            adv[r, n:], returns[r, n:] = gae(
+                rewards[r, n:], values[r, n:], dones[r, n:], rl.gamma, rl.lam
+            )
+        scored = torch.zeros(R, T, dtype=torch.bool, device=self.device)
+        for r in range(R):
+            scored[r, n_context[r] :] = True
+        a_mean, a_std = adv[scored].mean(), adv[scored].std() + 1e-8
+
+        learn_policy = self.iteration >= rl.value_warmup
+        stats: Dict[str, List[float]] = {
+            k: [] for k in ('policy_loss', 'value_loss', 'entropy', 'approx_kl', 'clip_frac')
+        }
+        self.policy.train()
+        self.value.train()
+        for _ in range(rl.epochs):
+            random.shuffle(items)
+            for i in range(0, len(items), rl.minibatch):
+                x, a, m, index = self.batch(inputs, actions, items[i : i + rl.minibatch])
+                sel_adv = torch.zeros(m.shape, device=self.device)
+                sel_ret = torch.zeros(m.shape, device=self.device)
+                sel_old = torch.zeros(m.shape, device=self.device)
+                for b, (row, first, end) in enumerate(index):
+                    sel_adv[b][m[b]] = (adv[row, first:end] - a_mean) / a_std
+                    sel_ret[b][m[b]] = returns[row, first:end]
+                    sel_old[b][m[b]] = old_logp[row, first:end]
+                with self.autocast():
+                    v = self.value(x).float()
+                value_loss = ((v - sel_ret) ** 2)[m].mean()
+                self.value_opt.zero_grad(set_to_none=True)
+                value_loss.backward()
+                nn.utils.clip_grad_norm_(self.value.parameters(), 1.0)
+                self.value_opt.step()
+                stats['value_loss'].append(value_loss.item())
+                if not learn_policy:
+                    continue
+                with self.autocast():
+                    lp, ent = log_probs(self.policy, x, a)
+                lp, ent = lp.float(), ent.float()
+                ratio = torch.exp(lp - sel_old)
+                surrogate = torch.min(
+                    ratio * sel_adv, ratio.clamp(1 - rl.clip, 1 + rl.clip) * sel_adv
+                )
+                policy_loss = -surrogate[m].mean() - rl.entropy * ent[m].mean()
+                self.opt.zero_grad(set_to_none=True)
+                policy_loss.backward()
+                nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
+                self.opt.step()
+                with torch.no_grad():
+                    stats['policy_loss'].append(policy_loss.item())
+                    stats['entropy'].append(ent[m].mean().item())
+                    stats['approx_kl'].append(((ratio - 1) - torch.log(ratio))[m].mean().item())
+                    stats['clip_frac'].append(
+                        ((ratio - 1).abs() > rl.clip)[m].float().mean().item()
+                    )
+        self.policy.eval()
+        self.value.eval()
+        self.iteration += 1
+        out = {k: float(np.mean(v)) for k, v in stats.items() if v}
+        out['reward_per_min'] = float(rewards[scored].sum() / scored.sum() * 3600)
+        out['value_mean'] = float(values[scored].mean())
+        out['windows'] = len(items)
+        return out
+
+    def save(self, tag: Optional[str] = None) -> Path:
+        """The learner's weights, playable by run_eval, and a checkpoint to go on from."""
+        name = f'{self.rl.name}-{tag or f"i{self.iteration:04d}"}'
+        path = self.run_dir / f'{name}.pth'
+        torch.save(self.policy.state_dict(), path)
+        shutil.copy(self.start_weights.with_suffix('.stats.json'), path.with_suffix('.stats.json'))
+        shutil.copy(self.start_weights.with_suffix('.model.json'), path.with_suffix('.model.json'))
+        ckpt = {
+            'iteration': self.iteration,
+            'policy': self.policy.state_dict(),
+            'value': self.value.state_dict(),
+            'opt': self.opt.state_dict(),
+            'value_opt': self.value_opt.state_dict(),
+            'rl': attr.asdict(self.rl),
+        }
+        torch.save(ckpt, self.run_dir / 'ckpt.pt.part')
+        (self.run_dir / 'ckpt.pt.part').replace(self.run_dir / 'ckpt.pt')
+        return path
+
+    def resume(self) -> None:
+        ckpt = torch.load(self.run_dir / 'ckpt.pt', map_location=self.device)
+        self.policy.load_state_dict(ckpt['policy'])
+        self.value.load_state_dict(ckpt['value'])
+        self.opt.load_state_dict(ckpt['opt'])
+        self.value_opt.load_state_dict(ckpt['value_opt'])
+        self.iteration = ckpt['iteration']
+
+
+# ------------------------------------------------------------------------------------------
+# the GPU process: play and learn
+
+
+def gpu_worker(
+    rl: RLConfig, cfg: CFG, seats: List[Tuple[int, int]], resume: bool, stop_file: Path, **shared
+) -> None:
+    try:
+        _gpu_worker(rl, cfg, seats, resume, stop_file, **shared)
+    except Exception as e:
+        logger.error(f'GPU worker: {e}\n{"".join(traceback.format_tb(e.__traceback__))}')
+        raise
+    finally:
+        for event in shared['stops']:
+            event.set()
+        for event in shared['output_ready']:
+            event.set()
+
+
+def _gpu_worker(
+    rl: RLConfig,
+    cfg: CFG,
+    seats: List[Tuple[int, int]],
+    resume: bool,
+    stop_file: Path,
+    shared_input: TensorDict,
+    shared_output: TensorDict,
+    shared_info: torch.Tensor,
+    input_ready: List[EventType],
+    output_ready: List[EventType],
+    new_game: List[EventType],
+    stops: List[EventType],
+) -> None:
+    """
+    `seats[w]` are the models of port 1 and 2 in worker w: 0 is the learner, 1.. the anchors.
+    Rows of the shared buffers: port 1 of worker w is row w, port 2 row n_workers + w.
+    """
+    setup_logger(Path(cfg.paths.logs) / 'selfplay.log')
+    torch.manual_seed(rl.seed)
+    random.seed(rl.seed)
+    device = torch.device('cuda')
+    n = len(seats)
+    learner = Learner(rl, cfg, device)
+    if resume:
+        learner.resume()
+        logger.info(f'Resumed at iteration {learner.iteration}')
+    anchors = [load_agent(cfg, a, device)[0].eval() for a in rl.anchors]
+    models: List[Model] = [learner.policy, *anchors]
+    names = ['learner', *rl.anchors]
+    # playing runs compiled, as in eval; the compiled learner shares its parameters, so every
+    # update shows up in play
+    infer = []
+    for model in models:
+        compiled = torch.compile(model, mode='default')
+        infer.append(compiled)
+    writer = None
+    if rl.wandb:
+        import wandb
+
+        writer = wandb.init(
+            project='fax26', name=rl.name, config=attr.asdict(rl), resume='allow', id=rl.name
+        )
+
+    # which rows each model plays, and which rows learn
+    row_model = torch.tensor([seats[r % n][r // n] for r in range(2 * n)], device=device)
+    groups = [torch.nonzero(row_model == m).flatten() for m in range(len(models))]
+    learn_rows = groups[0]
+    seq_len = learner.seq_len
+    # the groups that play, in the order of the rows of a frame's outputs
+    played = [
+        (m, g, torch.arange(len(g), device=device)) for m, g in enumerate(groups) if len(g)
+    ]
+    order = torch.cat([g for _, g, _ in played])
+    order_cpu = order.cpu()
+    # where the learner's rows are among them: first, in the order of learn_rows
+    learn_pos = torch.arange(len(learn_rows), device=device)
+    assert torch.equal(order[learn_pos], learn_rows)
+
+    # context windows as in run_eval, all rows
+    window = torch.stack([shared_input for _ in range(seq_len)], dim=-1).to(device)
+    n_frames = torch.zeros(2 * n, dtype=torch.long, device=device)
+    rows = torch.arange(2 * n, device=device)
+    game_id = torch.zeros(n, dtype=torch.long, device=device)
+
+    # what the learner's players saw and did, with up to seq_len frames of the last iteration
+    # before as context; the info is per worker
+    T = rl.rollout
+    C = seq_len - 1
+    R = len(learn_rows)
+    rec_inputs = torch.stack([shared_input[learn_rows.cpu()] for _ in range(C + T)], dim=1).to(
+        device
+    )
+    rec_actions = TensorDict(
+        {h: torch.zeros(R, C + T, shared_output[h].shape[-1], device=device) for h in HEADS},
+        batch_size=(R, C + T),
+    )
+    rec_info = torch.zeros(n, C + T, len(INFO), device=device)
+    rec_game = torch.full((n, C + T), -1, dtype=torch.long, device=device)
+
+    # results of finished games: per worker, (learner seat(s), opponent)
+    results: Dict[str, deque] = {a: deque(maxlen=200) for a in rl.anchors}
+    self_lengths: deque = deque(maxlen=200)
+    last_info = torch.zeros(n, len(INFO))
+    game_start = [time.time()] * n
+
+    def wait_for_inputs(timeout: float) -> None:
+        t0 = time.perf_counter()
+        for i, (flag, stop) in enumerate(zip(input_ready, stops)):
+            while not flag.is_set() and not stop.is_set():
+                if time.perf_counter() - t0 > timeout:
+                    raise RuntimeError(f'emulator {i} gave no frame for {timeout} s')
+                time.sleep(0.0001)
+
+    def end_game(w: int) -> None:
+        """Book the result of worker w's game that just ended, from its last frame."""
+        p1s, p1p, p2s, p2p = last_info[w].tolist()
+        winner = 0 if (p1s, -p1p) > (p2s, -p2p) else 1
+        a, b = seats[w]
+        if a == 0 and b == 0:
+            self_lengths.append(time.time() - game_start[w])
+        else:
+            learner_seat = 0 if a == 0 else 1
+            anchor = names[b if a == 0 else a]
+            results[anchor].append(float(winner == learner_seat))
+        game_start[w] = time.time()
+
+    wait_for_inputs(120.0)
+    t = 0
+    frames_played = 0
+    clock = time.time()
+    waited = 0.0
+    while not any(s.is_set() for s in stops):
+        wait_start = time.perf_counter()
+        wait_for_inputs(30.0)
+        waited += time.perf_counter() - wait_start
+        if any(s.is_set() for s in stops):
+            break
+        for w, flag in enumerate(new_game):
+            if flag.is_set():
+                flag.clear()
+                n_frames[w::n] = 0
+                game_id[w] += 1
+                end_game(w)
+        full = n_frames >= seq_len
+        idx = n_frames.clamp(max=seq_len - 1)
+        for key, win in window.items():
+            if full.any():
+                win[full, :-1] = win[full, 1:].clone()
+            win[rows, idx] = shared_input[key].to(device)
+        n_frames += 1
+        info = shared_info.clone()
+        last_info = info
+
+        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+            out = torch.cat(
+                [infer[m](window[g], temperature=1.0)[ar, idx[g]] for m, g, ar in played],
+                dim=0,
+            )  # type: ignore
+        for key in shared_output.keys():
+            shared_output[key][order_cpu] = out[key].float().cpu()
+
+        # record the learner's frames: the presses are the one-hots the heads sampled
+        k = C + t
+        rec_inputs[:, k] = window[learn_rows, idx[learn_rows]]
+        learn_out = out[learn_pos]
+        for h in HEADS:
+            rec_actions[h][:, k] = F.one_hot(
+                learn_out[h].argmax(-1), learn_out[h].shape[-1]
+            ).float()
+        rec_info[:, k] = info.to(device)
+        rec_game[:, k] = game_id
+
+        for flag, stop in zip(input_ready, stops):
+            if not stop.is_set():
+                flag.clear()
+        for flag in output_ready:
+            flag.set()
+        t += 1
+        frames_played += n
+
+        if t < T:
+            continue
+
+        # learn; the emulators wait for their next inputs meanwhile
+        learn_start = time.time()
+        workers = learn_rows % n
+        seat_of = learn_rows // n
+        rewards = torch.zeros(R, C + T, device=device)
+        dones = torch.zeros(R, C + T, dtype=torch.bool, device=device)
+        for r in range(R):
+            rewards[r], dones[r] = rewards_and_dones(
+                rec_info[workers[r]], rec_game[workers[r]], int(seat_of[r])
+            )
+        game = rec_game[workers]
+        # context frames that belong to the game the first new frame is in
+        n_ctx = []
+        for r in range(R):
+            ok = (game[r, :C] == game[r, C]) & (game[r, :C] >= 0)
+            first = C - int(ok.flip(0).long().cumprod(0).sum())
+            n_ctx.append(first)
+        # crop to the context actually there: windows() starts at index 0
+        lo = min(n_ctx)
+        stats = learner.update(
+            rec_inputs[:, lo:],
+            rec_actions[:, lo:],
+            rewards[:, lo:],
+            dones[:, lo:],
+            game[:, lo:],
+            [C - lo] * R,
+        )
+        stats['learn_seconds'] = time.time() - learn_start
+        stats['fps'] = frames_played / (time.time() - clock)
+        # the share of the playing time spent waiting for the emulators (the rest is the GPU's)
+        stats['wait_share'] = waited / max(learn_start - clock, 1e-9)
+        stats['iteration'] = learner.iteration
+        for a, res in results.items():
+            if res:
+                stats[f'win_rate_vs/{a}'] = float(np.mean(res))
+                stats[f'games_vs/{a}'] = len(res)
+        if self_lengths:
+            stats['self_game_seconds'] = float(np.mean(self_lengths))
+        logger.info(
+            f'iteration {learner.iteration}: '
+            + ', '.join(f'{k} {v:.4g}' for k, v in stats.items() if isinstance(v, (int, float)))
+        )
+        if writer is not None:
+            writer.log(stats, step=learner.iteration)
+        if learner.iteration % rl.save_every == 0:
+            learner.save()
+
+        # the last C frames are the next iteration's context
+        rec_inputs[:, :C] = rec_inputs[:, T:].clone()
+        for h in HEADS:
+            rec_actions[h][:, :C] = rec_actions[h][:, T:].clone()
+        rec_info[:, :C] = rec_info[:, T:].clone()
+        rec_game[:, :C] = rec_game[:, T:].clone()
+        t = 0
+        frames_played = 0
+        waited = 0.0
+        clock = time.time()
+        if stop_file.exists() or learner.iteration >= rl.max_iters:
+            logger.info(f'Stopping at iteration {learner.iteration}')
+            break
+    learner.save('last')
+    if writer is not None:
+        writer.finish()
+
+
+# ------------------------------------------------------------------------------------------
+
+
+def seat_plan(n_workers: int, n_self: int, n_anchors: int) -> List[Tuple[int, int]]:
+    """Models in port 1 and 2 of every worker: the learner against itself, then the anchors in
+    turn, the learner switching ports."""
+    seats = [(0, 0)] * n_self
+    for i in range(n_workers - n_self):
+        anchor = 1 + i % n_anchors
+        seats.append((0, anchor) if (i // n_anchors) % 2 == 0 else (anchor, 0))
+    return seats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        '--name', required=True, help='Run name; weights go to data/weights/<name>/.'
+    )
+    parser.add_argument('--start', required=True, help='Run name of the agent to start from.')
+    parser.add_argument(
+        '--anchors', nargs='*', default=[], help='Other frozen opponents (run names).'
+    )
+    parser.add_argument(
+        '--resume', action='store_true', help='Go on from data/weights/<name>/ckpt.pt.'
+    )
+    for field in attr.fields(RLConfig):
+        if field.name in ('name', 'start', 'anchors'):
+            continue
+        flag = '--' + field.name.replace('_', '-')
+        if field.type is bool or isinstance(field.default, bool):
+            parser.add_argument(flag, action='store_true')
+        else:
+            parser.add_argument(flag, type=type(field.default), default=field.default)
+    args = parser.parse_args()
+    values = {f.name: getattr(args, f.name) for f in attr.fields(RLConfig)}
+    values['anchors'] = [args.start, *[a for a in args.anchors if a != args.start]]
+    rl = RLConfig(**values)
+
+    cfg = get_cfg_defaults()
+    cfg = attr.evolve(cfg, eval=attr.evolve(cfg.eval, n_workers=rl.n_workers))
+    setup_logger(Path(cfg.paths.logs) / 'selfplay.log')
+    logger.info(f'RL config: {attr.asdict(rl)}')
+    mp.set_start_method('spawn', force=True)
+
+    seats = seat_plan(rl.n_workers, rl.n_self, len(rl.anchors))
+    run_names = [rl.start, *rl.anchors]
+    weights = [cfg.paths.weights / r / f'{r}.pth' for r in run_names]
+    pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
+    assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
+    seat_names = ['learner', *rl.anchors]
+    logger.info('Seats: ' + ', '.join(f'{seat_names[a]} v {seat_names[b]}' for a, b in seats))
+
+    n = rl.n_workers
+    mock = mock_framedata_as_tensordict(pres[0].trajectory_sampling_len)
+    mock_inputs = [p.preprocess_inputs(mock, 'p1')[-1] for p in pres]
+    widest = max(mock_inputs, key=lambda td: td['gamestate'].shape[-1]).clone()
+    for td in mock_inputs:
+        for key in td.keys():
+            if key not in widest.keys():
+                widest[key] = td[key]
+    shared_input = share_and_pin_memory(torch.stack([widest for _ in range(2 * n)], dim=0))  # type: ignore
+    shared_output = share_and_pin_memory(
+        torch.stack([pres[0].mock_preds_as_tensordict() for _ in range(2 * n)], dim=0)  # type: ignore
+    )
+    shared_info = torch.zeros(n, len(INFO)).share_memory_()
+    input_ready = [mp.Event() for _ in range(n)]
+    output_ready = [mp.Event() for _ in range(n)]
+    new_game = [mp.Event() for _ in range(n)]
+    stops = [mp.Event() for _ in range(n)]
+    stop_file = Path('jdh/stop-rl').resolve()
+    stop_file.unlink(missing_ok=True)
+
+    gpu = mp.Process(
+        target=gpu_worker,
+        kwargs=dict(
+            rl=rl,
+            cfg=cfg,
+            seats=seats,
+            resume=args.resume,
+            stop_file=stop_file,
+            shared_input=shared_input,
+            shared_output=shared_output,
+            shared_info=shared_info,
+            input_ready=input_ready,
+            output_ready=output_ready,
+            new_game=new_game,
+            stops=stops,
+        ),
+    )
+    gpu.start()
+
+    replay_root = cfg.paths.replays / 'rl' / rl.name
+    ports = find_open_udp_ports(n)
+    workers = []
+    for w, (a, b) in enumerate(seats):
+        replay_dir = replay_root / f'{w:03d}'
+        replay_dir.mkdir(parents=True, exist_ok=True)
+        p = mp.Process(
+            target=emulator_worker,
+            kwargs=dict(
+                cfg=cfg,
+                rank=w,
+                port=ports[w],
+                matchup=Matchup('BATTLEFIELD', 'FOX', 'FOX', 0, 1),
+                replay_dir=replay_dir,
+                preprocessors=(pres[a], pres[b]),
+                shared_input=shared_input,
+                shared_output=shared_output,
+                shared_info=shared_info,
+                input_ready=input_ready[w],
+                output_ready=output_ready[w],
+                new_game=new_game[w],
+                stop=stops[w],
+            ),
+        )
+        p.start()
+        workers.append(p)
+    try:
+        gpu.join()
+    except KeyboardInterrupt:
+        stop_file.touch()
+        gpu.join()
+    for event in stops:
+        event.set()
+    for p in workers:
+        p.join(timeout=60)
+    logger.info('Self-play ended')
+
+
+if __name__ == '__main__':
+    main()
