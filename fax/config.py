@@ -270,13 +270,12 @@ def model_cfg_path(weights_path: Path) -> Path:
 def with_model_cfg(cfg: CFG, weights_path: Path) -> CFG:
     """
     `cfg` with the model config that the weights at `weights_path` were trained with, so agents
-    of different shapes can play each other. Fields the saved config lacks (it predates them), and
-    the whole config of weights saved before training wrote one, come from `cfg.model`.
+    of different shapes can play each other. Fields the saved config lacks (it predates them) take
+    their value from before they existed (LEGACY_MODEL_FIELDS), else `cfg.model`'s. So do weights
+    saved before training wrote a config at all.
     """
     path = model_cfg_path(weights_path)
-    if not path.exists():
-        return cfg
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text()) if path.exists() else {}
     fields = {f.name for f in attr.fields(ModelCFG)}
     saved = {**LEGACY_MODEL_FIELDS, **saved}
     model = attr.evolve(cfg.model, **{k: v for k, v in saved.items() if k in fields})
