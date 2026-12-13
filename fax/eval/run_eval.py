@@ -34,7 +34,8 @@ from fax.processing.preprocessor import Preprocessor
 # Fox's costumes, close to the matchup colours of the thesis figures: default (white jacket),
 # orange, lavender and green
 # (FvA, trained on FvF and FvX, wears FvF's)
-COSTUME_BY_MATCHUP = {'FvF': 0, 'FvX': 1, 'XvX': 2, 'XvF': 3}
+# (XvA, trained on XvX and XvF, wears XvX's)
+COSTUME_BY_MATCHUP = {'FvF': 0, 'FvX': 1, 'XvX': 2, 'XvF': 3, 'XvA': 2}
 
 
 def cpu_worker(
@@ -472,7 +473,7 @@ def run_closed_loop_evaluation(
 
 def matchup_from_run_type(run_type: str) -> str:
     """Extract the training matchup from a run type, e.g. '1k-XvF-ft' -> 'XvF'."""
-    match = re.fullmatch(r'[^-]+-(FvA|[FX]v[FX])(-ft)?', run_type)
+    match = re.fullmatch(r'[^-]+-([FX]vA|[FX]v[FX])(-ft)?', run_type)
     assert match is not None, f"Run type '{run_type}' is not like <n-epochs>-<matchup>[-ft]"
     return match.group(1)
 

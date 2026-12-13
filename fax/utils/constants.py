@@ -239,4 +239,6 @@ MATCHUP_TO_BUCKET: Final[Dict[str, str]] = {
     'XvX': 'nofox',
     # the Fox's side of every game with a Fox (FvF and FvX), filtered by rank: build_dataset.py --fva
     'FvA': 'fva',
+    # every player who isn't a Fox, against anyone (XvX and XvF): a view, build_dataset.py --views
+    'XvA': 'xva',
 }

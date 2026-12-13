@@ -15,6 +15,8 @@ from fax.processing.preprocessor import Preprocessor, convert_ndarray_to_tensord
 from fax.utils.constants import MATCHUP_TO_BUCKET, Player
 
 FOX = 2  # character ID for Fox
+# the sets whose egos.npy names the players to learn from
+LEARNER_SETS = ('FvA', 'XvA')
 
 
 def collate_tensordicts(batch: Sequence[TensorDict]) -> TensorDict:
@@ -50,8 +52,8 @@ class FAXDataset(Dataset):
         self.preprocessor = Preprocessor(cfg)
         self.window = self.preprocessor.trajectory_sampling_len
         assert (np.diff(self.offsets) >= self.window).all(), 'a replay is shorter than a window'
-        # FvA: which players of each replay are a Fox the set was built for
-        self.egos = load_egos(split_dir(cfg, matchup, split)) if matchup == 'FvA' else None
+        # FvA and XvA: which players of each replay the set learns from
+        self.egos = load_egos(split_dir(cfg, matchup, split)) if matchup in LEARNER_SETS else None
         # the replays this dataset draws from: all, or with n_replays a subset of the train split.
         # The subset is a prefix of one fixed permutation, whatever the run's seed, so a smaller
         # subset is part of every larger one
@@ -86,8 +88,8 @@ class FAXDataset(Dataset):
             ego: Player = rng.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
         elif self.matchup == 'FvX':
             ego: Player = 'p1' if sample_td['p1_character'][0] == FOX else 'p2'
-        elif self.matchup == 'FvA':
-            # the qualifying Fox; when both are, either in training and player 1 in validation
+        elif self.matchup in LEARNER_SETS:
+            # the player the set learns from; when both: either in training, player 1 in validation
             egos = int(self.egos[idx])  # type: ignore[index]
             if egos == 3:
                 ego = rng.choice(('p1', 'p2')) if self.both_perspectives else 'p1'

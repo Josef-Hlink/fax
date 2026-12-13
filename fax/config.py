@@ -75,7 +75,7 @@ class TrainingCFG:
             raise ValueError(f'val_every must be at least 1, got {self.val_every}')
         if self.precision not in ('bf16', 'tf32', 'fp32'):
             raise ValueError(f'precision must be bf16, tf32 or fp32, got {self.precision}')
-        allowed_matchups = ['FvF', 'FvX', 'XvF', 'XvX', 'FvA']
+        allowed_matchups = ['FvF', 'FvX', 'XvF', 'XvX', 'FvA', 'XvA']
         if self.matchup not in allowed_matchups:
             raise ValueError(f'matchup must be one of {allowed_matchups}, got {self.matchup}')
 
