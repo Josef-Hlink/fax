@@ -318,7 +318,9 @@ def write_view(
 ) -> None:
     """
     Write a split that is a view of the pools (see PoolView): its `replays` as (pool part,
-    position in it, egos: 0 unless FvA), in order; its `columns` 'compact' or 'all'.
+    position in it, egos: which players to learn from, 0 when the matchup decides), in order; its
+    `columns` 'compact' or 'all'. The pools are found from the split by a relative path, so the
+    data directory can move as a whole.
     """
     assert columns in ('compact', 'all'), columns
     split_dir.mkdir(parents=True, exist_ok=True)
@@ -332,8 +334,9 @@ def write_view(
     np.save(split_dir / VIEW_REPLAYS, entries)
     np.save(split_dir / EPISODES, episodes)
     if any(egos for _, _, egos in replays):
-        np.save(split_dir / EGOS, np.array([egos for _, _, egos in replays], dtype=np.uint8))
-    meta = {'pool': str(pool_dir.resolve()), 'parts': parts, 'columns': columns}
+        np.save(split_dir / EGOS, np.array([egos for _, _, egos in replays], dtype=np.int8))
+    pool = os.path.relpath(pool_dir.resolve(), split_dir.resolve())
+    meta = {'pool': pool, 'parts': parts, 'columns': columns}
     (split_dir / VIEW).write_text(json.dumps(meta) + '\n')
 
 
@@ -346,7 +349,8 @@ class PoolView(Frames):
 
     def __init__(self, split_dir: Path):
         meta = json.loads((split_dir / VIEW).read_text())
-        self.pool, self.parts = Path(meta['pool']), meta['parts']
+        # relative to the split (older views held an absolute path, which joining keeps)
+        self.pool, self.parts = split_dir / meta['pool'], meta['parts']
         self.entries = np.load(split_dir / VIEW_REPLAYS)
         self.offsets = np.load(split_dir / EPISODES)
         assert len(self.offsets) == len(self.entries) + 1, f'{split_dir}: {EPISODES} is off'
