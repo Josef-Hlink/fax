@@ -9,8 +9,16 @@ dataset is cheap.
 
 Besides the buckets there is FvA (`--fva <ranks>`): the Fox's side of every FvF and FvX game
 in which a Fox of those ranks plays, e.g. only Master Foxes.
+
+`--views` writes sets that copy nothing: a view lists its replays and which of their players to
+learn from, and training reads them straight from the pools (see pools.py). FvA is every Fox
+player, XvA every player who isn't a Fox, so the two hold each player of each game exactly once;
+nofox, onefox and twofox are the buckets' 32k splits as the index labelled them for `--labels-from`
+(their copies were built from those). Every replay of a view needs a train or val label, which
+`--label-rest` gives the replays the index has none for.
 """
 
+import hashlib
 import json
 import sys
 from collections import defaultdict
@@ -26,7 +34,7 @@ from fax.config import create_parser, parse_args
 from fax.dataprep.database import DataBase
 from fax.dataprep.frames import BLOCK, EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
-from fax.dataprep.pools import PoolReader
+from fax.dataprep.pools import PoolReader, write_view
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
 from fax.utils.schema import (
     COMPACT_CODES,
@@ -85,13 +93,122 @@ def build_dataset(
 FOX_CHARACTER = 2  # Slippi's character ID of Fox, as in the index
 
 
-def fox_egos(replay: Dict[str, Any], ranks: Sequence[str]) -> int:
-    """Which players of a replay are a Fox of one of `ranks`: 1 for player 1, 2 for player 2."""
+def learner_egos(replay: Dict[str, Any], fox: bool, ranks: Sequence[str] = ()) -> int:
+    """
+    Which players of a replay to learn from: those who are (`fox`) or aren't a Fox, of one of
+    `ranks` (any, if none): 1 for player 1, 2 for player 2, 3 for both.
+    """
     return sum(
         bit
         for bit, player in ((1, 'p1'), (2, 'p2'))
-        if replay[f'{player}char'] == FOX_CHARACTER and replay[f'{player}rank'] in ranks
+        if (replay[f'{player}char'] == FOX_CHARACTER) == fox
+        and (not ranks or replay[f'{player}rank'] in ranks)
     )
+
+
+def fox_egos(replay: Dict[str, Any], ranks: Sequence[str]) -> int:
+    """Which players of a replay are a Fox of one of `ranks`: 1 for player 1, 2 for player 2."""
+    return learner_egos(replay, True, ranks)
+
+
+# per view: the buckets it draws from and whether it learns from the Fox players; the bucket
+# views reproduce the 32k splits and let the matchup pick the player, as the copies did
+VIEW_SETS: Dict[str, tuple[tuple[str, ...], bool | None]] = {
+    'fva': (('onefox', 'twofox'), True),
+    'xva': (('nofox', 'onefox'), False),
+    'nofox': (('nofox',), None),
+    'onefox': (('onefox',), None),
+    'twofox': (('twofox',), None),
+}
+
+
+def val_by_hash(file_name: str, per_mille: int) -> bool:
+    """A fixed pick of about `per_mille` in 1,000 replays, the same on every machine and run."""
+    digest = hashlib.blake2b(file_name.encode(), digest_size=8).digest()
+    return int.from_bytes(digest, 'big') % 1000 < per_mille
+
+
+def label_rest(db_path: Path, val_per_mille: int, changes: Path) -> None:
+    """
+    Give every pooled replay without a split one: val for about `val_per_mille` in 1,000 (by a
+    hash of its file name), train for the rest. Labelled replays keep theirs, so no replay ever
+    moves between splits. The changes are listed in `changes` (id, file_name, bucket, split).
+    """
+    db = DataBase(db_path)
+    rows = db.cursor.execute(
+        'SELECT id, file_name, bucket FROM replays WHERE split IS NULL '
+        'AND pool_part IS NOT NULL AND pool_part != ?',
+        (FAILED,),
+    ).fetchall()
+    new = {'train': [], 'val': []}
+    for _, file_name, _ in rows:
+        new['val' if val_by_hash(file_name, val_per_mille) else 'train'].append(file_name)
+    with open(changes, 'w') as f:
+        f.write('id\tfile_name\tbucket\tsplit\n')
+        for id_, file_name, bucket in rows:
+            split = 'val' if val_by_hash(file_name, val_per_mille) else 'train'
+            f.write(f'{id_}\t{file_name}\t{bucket}\t{split}\n')
+    for split, names in new.items():
+        db.set_split(names, split)
+    db.close()
+    logger.info(f'Labelled {len(new["train"])} replays train, {len(new["val"])} val ({changes})')
+
+
+def build_views(
+    db_path: Path,
+    mds_dir: Path,
+    pool_dir: Path,
+    sets: Sequence[str],
+    ranks: Sequence[str] = (),
+    labels_from: Path | None = None,
+) -> None:
+    """
+    Write each of `sets` (see VIEW_SETS) as views of the pools into `mds_dir/<set>/<split>`:
+    every labelled replay of its buckets with a player to learn from (of `ranks`, if any), in the
+    order of the pools. The bucket sets take their labels from the index at `labels_from`.
+    """
+    db = DataBase(db_path)
+    labels = None
+    if any(VIEW_SETS[name][1] is None for name in sets):
+        assert labels_from is not None, 'the bucket views need --labels-from'
+        old = DataBase(labels_from)
+        labels = dict(old.cursor.execute('SELECT file_name, split FROM replays').fetchall())
+        old.close()
+    for name in sets:
+        buckets, fox = VIEW_SETS[name]
+        splits: Dict[str, List[tuple[str, int, int]]] = {'train': [], 'val': []}
+        unlabelled = 0
+        for bucket in buckets:
+            for r in db.replays_in_bucket(BUCKETS.index(bucket)):
+                if r['pool_part'] in (None, FAILED):
+                    continue
+                egos = 0 if fox is None else learner_egos(r, fox, ranks)
+                split = r['split'] if labels is None or fox is not None else labels[r['file_name']]
+                if fox is not None and not egos:
+                    continue
+                if split is None:
+                    unlabelled += fox is not None
+                    continue
+                splits[split].append((r['pool_part'], r['pool_pos'], egos))
+        assert not unlabelled, f'{name}: {unlabelled} replays have no split (see --label-rest)'
+        for split, replays in splits.items():
+            replays.sort()
+            write_view(mds_dir / name / split, pool_dir, replays, 'compact')
+        meta = {
+            'view': True,
+            'buckets': list(buckets),
+            'learner': {True: 'Fox', False: 'not Fox', None: 'by matchup'}[fox],
+            'ranks': list(ranks) or 'all',
+            **{f'n_{split}': len(rs) for split, rs in splits.items()},
+            **{
+                f'n_{split}_sides': sum(bin(egos).count('1') for _, _, egos in rs)
+                for split, rs in splits.items()
+                if fox is not None
+            },
+        }
+        (mds_dir / name / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
+        logger.info(f'{name}: {meta}')
+    db.close()
 
 
 def build_fva(
@@ -233,10 +350,51 @@ if __name__ == '__main__':
         'about 17 bytes a frame against 364 for --slim. '
         'Not for the projectile inputs.',
     )
+    parser.add_argument(
+        '--views',
+        nargs='+',
+        choices=list(VIEW_SETS),
+        help='Write these sets as views of the pools (see the module docstring), into --mds.',
+    )
+    parser.add_argument(
+        '--ranks', nargs='+', default=[], help='With --views: only learners of these ranks.'
+    )
+    parser.add_argument(
+        '--pools', type=Path, help='With --views: the pools (default: the pool directory of --mds).'
+    )
+    parser.add_argument(
+        '--labels-from',
+        type=Path,
+        help='With --views of buckets: the index whose labels their 32k splits were built from.',
+    )
+    parser.add_argument(
+        '--label-rest',
+        type=int,
+        metavar='PER_MILLE',
+        help='Give every replay without a split one: val for about PER_MILLE in 1,000 (by a hash '
+        'of its file name), train for the rest; then stop. Lists the changes next to the index.',
+    )
     args = parser.parse_args()
     cfg = parse_args(args, __file__)
 
+    if args.label_rest is not None:
+        label_rest(cfg.paths.sql, args.label_rest, cfg.paths.sql.with_suffix('.labels.tsv'))
+        sys.exit(0)
     mds_dir = cfg.paths.mds.expanduser().resolve()
+    if args.views:
+        for name in args.views:
+            if (mds_dir / name).exists() and any((mds_dir / name).iterdir()):
+                logger.error(f'{mds_dir / name} already has contents; please delete it first')
+                sys.exit(1)
+        build_views(
+            cfg.paths.sql,
+            mds_dir,
+            args.pools or mds_dir / POOL_DIR,
+            args.views,
+            ranks=args.ranks,
+            labels_from=args.labels_from,
+        )
+        sys.exit(0)
     for bucket in ['fva'] if args.fva else args.buckets:
         if (mds_dir / bucket).exists() and any((mds_dir / bucket).iterdir()):
             logger.error(f'{mds_dir / bucket} already has contents; please delete it first')
