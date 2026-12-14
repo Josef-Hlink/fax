@@ -49,6 +49,7 @@ from fax.config import CFG, get_cfg_defaults, setup_logger, with_model_cfg
 from fax.eval.run_eval import mock_framedata_as_tensordict, pad_gamestate, share_and_pin_memory
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
+from fax.rl.stream import StreamingPolicy
 from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
 from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
 
@@ -81,6 +82,7 @@ class RLConfig:
     wandb: bool = False
     wandb_project: str = 'fax26-rl'  # its charts differ from the imitation runs' in fax26
     seed: int = 0
+    kv_cache: bool = False  # play a frame at a time with a key-value cache (fax/rl/stream.py)
 
 
 # ------------------------------------------------------------------------------------------
@@ -584,6 +586,16 @@ def play_and_learn(
     learn_pos = torch.arange(len(learn_rows), device=device)
     assert torch.equal(order[learn_pos], learn_rows)
 
+    # with a key-value cache: one per model that plays, over its rows
+    streams: List[StreamingPolicy] = []
+    row_stream = torch.zeros(2 * n, dtype=torch.long)
+    row_pos = torch.zeros(2 * n, dtype=torch.long)
+    if rl.kv_cache:
+        for i, (m, g, _) in enumerate(played):
+            streams.append(StreamingPolicy(models[m], len(g), device))
+            row_stream[g.cpu()] = i
+            row_pos[g.cpu()] = torch.arange(len(g))
+
     frame = games.frame(120.0)
     if frame is None:
         return
@@ -638,6 +650,9 @@ def play_and_learn(
             n_frames[w::n] = 0
             game_id[w] += 1
             end_game(w)
+            for r in (w, n + w):
+                if streams:
+                    streams[int(row_stream[r])].reset(row_pos[r : r + 1].to(device))
         full = n_frames >= seq_len
         idx = n_frames.clamp(max=seq_len - 1)
         for key, win in window.items():
@@ -649,10 +664,14 @@ def play_and_learn(
         last_info = info
 
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
-            out = torch.cat(
-                [infer[m](window[g], temperature=1.0)[ar, idx[g]] for m, g, ar in played],
-                dim=0,
-            )  # type: ignore
+            if streams:
+                now = window[rows, idx]
+                out = torch.cat([s.step(now[g]) for s, (_, g, _) in zip(streams, played)], dim=0)  # type: ignore
+            else:
+                out = torch.cat(
+                    [infer[m](window[g], temperature=1.0)[ar, idx[g]] for m, g, ar in played],
+                    dim=0,
+                )  # type: ignore
         wait_start = time.perf_counter()
         games.send(out, order)
         waited += time.perf_counter() - wait_start
@@ -691,6 +710,11 @@ def play_and_learn(
                 stop_file,
             ):
                 break
+            if streams:
+                # the learner's cache was made by its old parameters
+                g = played[0][1]
+                with torch.autocast('cuda', dtype=torch.bfloat16):
+                    streams[0].rebuild(window[g], n_frames[g])
             t = 0
             frames_played = 0
             waited = 0.0

@@ -27,6 +27,7 @@ from fax.config import CFG, get_cfg_defaults, with_model_cfg
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.rl.sim import SimEnv, SimGames, SimShards
+from fax.rl.stream import StreamingPolicy
 
 
 def weights_path(cfg: CFG, agent: str) -> Path:
@@ -64,6 +65,9 @@ def main() -> None:
     parser.add_argument('--sim-data', default='data/msl')
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
+    parser.add_argument(
+        '--kv-cache', action='store_true', help='Play with a key-value cache (fax/rl/stream.py).'
+    )
     args = parser.parse_args()
     assert args.lanes % 2 == 0
 
@@ -89,6 +93,11 @@ def main() -> None:
     row_model = torch.tensor([seats[r % n][r // n] for r in range(2 * n)], device=device)
     groups = [torch.nonzero(row_model == m).flatten() for m in range(2)]
     order = torch.cat(groups)
+    streams = [StreamingPolicy(m, len(g), device) for m, g in zip(models, groups)]
+    # each row's place in its model's group
+    pos = torch.zeros(2 * n, dtype=torch.long, device=device)
+    for g in groups:
+        pos[g] = torch.arange(len(g), device=device)
     frame = env.frame(0)
     assert frame is not None
     window = torch.stack([frame[0] for _ in range(seq_len)], dim=-1).to(device)
@@ -107,6 +116,8 @@ def main() -> None:
         info_np = info.numpy()
         for w in np.flatnonzero(new.numpy()):
             n_frames[w::n] = 0
+            for r in (w, n + w):
+                streams[int(row_model[r])].reset(pos[r : r + 1])
             if done[w] < quota:
                 p1s, p1p, p2s, p2p = last[w]
                 winner_port = 0 if (p1s, -p1p) > (p2s, -p2p) else 1
@@ -138,15 +149,19 @@ def main() -> None:
             win[rows, idx] = inputs[key].to(device)
         n_frames += 1
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
-            out = torch.cat(
-                [
-                    infer[m](window[g], temperature=1.0)[
-                        torch.arange(len(g), device=device), idx[g]
-                    ]
-                    for m, g in enumerate(groups)
-                ],
-                dim=0,
-            )  # type: ignore
+            if args.kv_cache:
+                now = window[rows, idx]
+                out = torch.cat([s.step(now[g]) for s, g in zip(streams, groups)], dim=0)
+            else:
+                out = torch.cat(
+                    [
+                        infer[m](window[g], temperature=1.0)[
+                            torch.arange(len(g), device=device), idx[g]
+                        ]
+                        for m, g in enumerate(groups)
+                    ],
+                    dim=0,
+                )  # type: ignore
         env.send(out, order)
         frame = env.frame(0)
         assert frame is not None
