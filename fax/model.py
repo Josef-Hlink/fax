@@ -293,7 +293,7 @@ class _SlidingWindow:
         self.back = d.clamp(0, L - 1)
         g = game.view(B, n, L)
         # the chunk before chunk 0 is no game's: an id below every game's
-        none = torch.full_like(g[:, :1], int(game.min()) - 1)
+        none = torch.zeros_like(g[:, :1]) + (game.min() - 1)
         before = torch.cat([none, g[:, :-1]], dim=1)
         g_keys = torch.cat([before, g], dim=2)  # (B, n, 2L)
         same = g[..., :, None] == g_keys[..., None, :]  # (B, n, L, 2L)

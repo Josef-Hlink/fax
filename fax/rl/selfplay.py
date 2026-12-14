@@ -124,18 +124,21 @@ def features(model: Model, inputs: TensorDict, game: Optional[torch.Tensor] = No
 
 
 def log_probs(
-    model: Model, inputs: TensorDict, actions: TensorDict, game: Optional[torch.Tensor] = None
+    model: Model,
+    inputs: TensorDict,
+    actions: TensorDict,
+    game: Optional[torch.Tensor] = None,
+    sliding=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Log-probability of the actions taken and the entropy of the policy, per frame. Every head
     is conditioned on the presses of the heads before it, as when playing. With `game`, over a
-    sliding window (Model.forward_sliding).
+    sliding window: `sliding`, a compiled model.forward_sliding, or else that itself.
     """
-    logits = (
-        model(inputs, actions)
-        if game is None
-        else model.forward_sliding(inputs, actions, game=game)
-    )
+    if game is None:
+        logits = model(inputs, actions)
+    else:
+        logits = (sliding or model.forward_sliding)(inputs, actions, game=game)
     logp = torch.zeros(logits.batch_size, device=inputs['gamestate'].device)
     entropy = torch.zeros_like(logp)
     for head in HEADS:
@@ -301,6 +304,9 @@ class Learner:
         self.policy, self.start_weights, self.agent_cfg = load_agent(cfg, rl.start, device)
         value_body, _, _ = load_agent(cfg, rl.start, device)
         self.value = ValueNet(value_body).to(device)
+        # with sliding: the passes over whole rollouts, compiled (they share the parameters)
+        self.policy_fwd = torch.compile(self.policy.forward_sliding) if rl.sliding else None
+        self.value_fwd = torch.compile(self.value) if rl.sliding else self.value
         self.opt = torch.optim.AdamW(self.policy.parameters(), lr=rl.lr, weight_decay=0.0)
         self.value_opt = torch.optim.AdamW(
             self.value.parameters(), lr=rl.value_lr, weight_decay=0.0
@@ -369,8 +375,8 @@ class Learner:
             for i in range(0, len(items), per * 2):
                 x, a, m, index = self.batch(inputs, actions, items[i : i + per * 2])
                 g = games_of(index)
-                v = self.value(x, g).float()
-                lp, _ = log_probs(self.policy, x, a, g)
+                v = self.value_fwd(x, g).float()
+                lp, _ = log_probs(self.policy, x, a, g, self.policy_fwd)
                 for b, (row, first, end) in enumerate(index):
                     sel = m[b]
                     values[row, first:end] = v[b][sel]
@@ -406,7 +412,7 @@ class Learner:
                     sel_ret[b][m[b]] = returns[row, first:end]
                     sel_old[b][m[b]] = old_logp[row, first:end]
                 with self.autocast():
-                    v = self.value(x, g).float()
+                    v = self.value_fwd(x, g).float()
                 value_loss = ((v - sel_ret) ** 2)[m].mean()
                 self.value_opt.zero_grad(set_to_none=True)
                 value_loss.backward()
@@ -416,7 +422,7 @@ class Learner:
                 if not learn_policy:
                     continue
                 with self.autocast():
-                    lp, ent = log_probs(self.policy, x, a, g)
+                    lp, ent = log_probs(self.policy, x, a, g, self.policy_fwd)
                 lp, ent = lp.float(), ent.float()
                 ratio = torch.exp(lp - sel_old)
                 surrogate = torch.min(
@@ -807,8 +813,9 @@ def learn(
         ok = (game[r, :C] == game[r, C]) & (game[r, :C] >= 0)
         first = C - int(ok.flip(0).long().cumprod(0).sum())
         n_ctx.append(first)
-    # crop to the context actually there: windows() starts at index 0
-    lo = min(n_ctx)
+    # crop to the context actually there: windows() starts at index 0; with sliding, keep all
+    # of it, so every update sees one shape (compiled once) and game ids mask what isn't there
+    lo = 0 if rl.sliding else min(n_ctx)
     stats = learner.update(
         rec_inputs[:, lo:],
         rec_actions[:, lo:],
