@@ -164,6 +164,49 @@ class Model(nn.Module):
             batch_size=(B, L),
         )
 
+    def features_sliding(
+        self, inputs: TensorDict, game: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """
+        The transformer's output (B, T, D) for sequences of any length T, each frame attending to
+        itself and the block_size - 1 frames before it, in every layer: what a key-value cache
+        plays (fax/rl/stream.py), as one pass. Frames of different games (`game` (B, T), ids;
+        default: one game per row) never attend to each other. Computed in chunks of block_size
+        frames, each attending to itself and the chunk before, so the work grows with T, not T^2.
+        """
+        B, T, _ = inputs['gamestate'].shape
+        L = self.block_size
+        pad = -T % L
+        if game is None:
+            game = torch.zeros(B, T, dtype=torch.long, device=inputs.device)
+        if pad:
+            inputs = _pad_time(inputs, pad)
+            # padding frames: a game of their own each, so each attends only to itself
+            fill = torch.arange(pad, device=game.device) + game.max() + 1
+            game = torch.cat([game, fill.expand(B, pad)], dim=1)
+        window = _SlidingWindow(game, L)
+
+        x = self._embed_inputs(inputs)
+        x = cast(nn.Linear, self.transformer['proj_down'])(x)
+        x = cast(nn.Dropout, self.transformer['drop'])(x)
+        for block in cast(nn.ModuleList, self.transformer['h']):
+            x = block.sliding(x, window)
+        x = cast(nn.LayerNorm, self.transformer['ln_f'])(x)
+        return x[:, :T]
+
+    def forward_sliding(
+        self,
+        inputs: TensorDict,
+        targets: TensorDict | None = None,
+        temperature: float = 1.0,
+        game: torch.Tensor | None = None,
+    ) -> TensorDict:
+        """`forward` over a sliding window (features_sliding), for sequences of any length."""
+        assert self.heads == 'autoregressive', 'forward_sliding has only autoregressive heads'
+        return self._decode_autoregressive(
+            self.features_sliding(inputs, game), targets, temperature
+        )
+
     # private helper methods
     def _decode_autoregressive(
         self, x: torch.Tensor, targets: TensorDict | None, temperature: float
@@ -224,6 +267,55 @@ class Model(nn.Module):
             ],
             dim=-1,
         )
+
+
+def _pad_time(td: TensorDict, pad: int) -> TensorDict:
+    """`td` (B, T) with its last frame repeated `pad` times."""
+    return torch.cat([td, td[:, -1:].expand(td.shape[0], pad)], dim=1)  # type: ignore
+
+
+class _SlidingWindow:
+    """
+    What every layer of a sliding-window pass shares, for T = n * L frames cut in n chunks of L:
+    chunk c's queries attend to the keys of chunks c - 1 and c (2L of them) that are 0 to L - 1
+    frames back and of the same game. `mask` (B * n, 1, L, 2L); `back` (L, 2L): how many frames
+    back each key is, clamped to [0, L - 1].
+    """
+
+    def __init__(self, game: torch.Tensor, L: int) -> None:
+        B, T = game.shape
+        n = T // L
+        self.L, self.n = L, n
+        i = torch.arange(L, device=game.device)[:, None]
+        j = torch.arange(2 * L, device=game.device)[None, :]
+        d = L + i - j
+        near = (d >= 0) & (d < L)  # (L, 2L)
+        self.back = d.clamp(0, L - 1)
+        g = game.view(B, n, L)
+        # the chunk before chunk 0 is no game's: an id below every game's
+        none = torch.full_like(g[:, :1], int(game.min()) - 1)
+        before = torch.cat([none, g[:, :-1]], dim=1)
+        g_keys = torch.cat([before, g], dim=2)  # (B, n, 2L)
+        same = g[..., :, None] == g_keys[..., None, :]  # (B, n, L, 2L)
+        self.mask = (same & near).reshape(B * n, 1, L, 2 * L)
+
+    def queries(self, t: torch.Tensor) -> torch.Tensor:
+        """(B, H, T, hs) -> (B * n, H, L, hs)"""
+        B, H, _, hs = t.shape
+        return t.view(B, H, self.n, self.L, hs).transpose(1, 2).reshape(B * self.n, H, self.L, hs)
+
+    def keys(self, t: torch.Tensor) -> torch.Tensor:
+        """(B, H, T, hs) -> (B * n, H, 2L, hs): each chunk after the one before it"""
+        B, H, _, hs = t.shape
+        cur = t.view(B, H, self.n, self.L, hs)
+        before = torch.cat([torch.zeros_like(cur[:, :, :1]), cur[:, :, :-1]], dim=2)
+        both = torch.cat([before, cur], dim=3)  # (B, H, n, 2L, hs)
+        return both.transpose(1, 2).reshape(B * self.n, H, 2 * self.L, hs)
+
+    def merge(self, y: torch.Tensor, B: int) -> torch.Tensor:
+        """(B * n, H, L, hs) -> (B, T, H * hs)"""
+        _, H, L, hs = y.shape
+        return y.view(B, self.n, H, L, hs).permute(0, 1, 3, 2, 4).reshape(B, self.n * L, H * hs)
 
 
 class _MLP(nn.Module):
@@ -312,6 +404,24 @@ class _CausalSelfAttentionRelativePosition(nn.Module):
         y = self.resid_dropout(self.c_proj(y))
         return y
 
+    def sliding(self, x: torch.Tensor, w: _SlidingWindow) -> torch.Tensor:
+        """forward over a sliding window (Model.forward_sliding): a key d frames back scores
+        q . Er[L - 1 - d], as skew() lays it out."""
+        B, T, D = x.size()
+        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
+        q = w.queries(q.view(B, T, self.n_heads, self.hs).transpose(1, 2))
+        k = w.keys(k.view(B, T, self.n_heads, self.hs).transpose(1, 2))
+        v = w.keys(v.view(B, T, self.n_heads, self.hs).transpose(1, 2))
+        L = self.block_size
+        QEr = q @ self.Er.transpose(0, 1)  # (B * n, H, L, L): column r scores L - 1 - r back
+        index = (L - 1 - w.back).expand(*QEr.shape[:2], L, 2 * L)
+        Srel = QEr.gather(-1, index)
+        scale = 1.0 / math.sqrt(self.hs)
+        bias = (Srel * scale).masked_fill(~w.mask, float('-inf'))
+        dropout = self.dropout if self.training else 0.0
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=dropout, scale=scale)
+        return self.resid_dropout(self.c_proj(w.merge(y, B)))
+
 
 class _CausalSelfAttentionRoPE(nn.Module):
     """
@@ -365,6 +475,28 @@ class _CausalSelfAttentionRoPE(nn.Module):
         y = self.resid_dropout(self.c_proj(y))
         return y
 
+    def sliding(self, x: torch.Tensor, w: _SlidingWindow) -> torch.Tensor:
+        """forward over a sliding window (Model.forward_sliding): queries and keys rotated by
+        their frame's place in the sequence, which only their distance matters to."""
+        B, T, D = x.size()
+        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
+        q = q.view(B, T, self.n_heads, self.hs).transpose(1, 2)
+        k = k.view(B, T, self.n_heads, self.hs).transpose(1, 2)
+        inv_freq = 1.0 / (
+            10000 ** (torch.arange(0, self.hs, 2, device=x.device).double() / self.hs)
+        )
+        angles = torch.outer(torch.arange(T, device=x.device).double(), inv_freq)
+        cos, sin = angles.cos().repeat(1, 2).float(), angles.sin().repeat(1, 2).float()
+        q1, q2 = q.chunk(2, dim=-1)
+        k1, k2 = k.chunk(2, dim=-1)
+        q = (q * cos + torch.cat((-q2, q1), dim=-1) * sin).to(q.dtype)
+        k = (k * cos + torch.cat((-k2, k1), dim=-1) * sin).to(k.dtype)
+        q, k = w.queries(q), w.keys(k)
+        v = w.keys(v.view(B, T, self.n_heads, self.hs).transpose(1, 2))
+        dropout = self.dropout if self.training else 0.0
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=w.mask, dropout_p=dropout)
+        return self.resid_dropout(self.c_proj(w.merge(y, B)))
+
 
 ATTENTION_BY_POS = {
     'relative': _CausalSelfAttentionRelativePosition,
@@ -384,6 +516,11 @@ class _Block(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.attn(self.ln_1(x))
+        x = x + self.mlp(self.ln_2(x))
+        return x
+
+    def sliding(self, x: torch.Tensor, window: _SlidingWindow) -> torch.Tensor:
+        x = x + self.attn.sliding(self.ln_1(x), window)
         x = x + self.mlp(self.ln_2(x))
         return x
 

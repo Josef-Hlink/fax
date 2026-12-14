@@ -51,7 +51,6 @@ class FAXDataset(Dataset):
             raise ValueError(f'{split_dir(cfg, matchup, split)} is compact: no projectile columns')
         self.preprocessor = Preprocessor(cfg)
         self.window = self.preprocessor.trajectory_sampling_len
-        assert (np.diff(self.offsets) >= self.window).all(), 'a replay is shorter than a window'
         # FvA and XvA: which players of each replay the set learns from
         self.egos = load_egos(split_dir(cfg, matchup, split)) if matchup in LEARNER_SETS else None
         # the replays this dataset draws from: all, or with n_replays a subset of the train split.
@@ -63,9 +62,16 @@ class FAXDataset(Dataset):
             n = cfg.training.n_replays
             assert n <= n_all, f'n_replays is {n}, but the train split has only {n_all} replays'
             self.replays = np.sort(np.random.default_rng(0).permutation(n_all)[:n])
+        # replays shorter than a window can't be sampled (none are, at the usual seq_len)
+        self.replays = self.replays[np.diff(self.offsets)[self.replays] >= self.window]
+        assert len(self.replays), 'every replay is shorter than a window'
 
     def __len__(self) -> int:
         return len(self.replays)
+
+    def window_start(self, rng: random.Random, n_frames: int) -> int:
+        """Where the window starts in a replay of `n_frames` frames."""
+        return rng.randint(0, n_frames - self.window)
 
     def __getitem__(self, item: tuple[int, int]) -> TensorDict:
         """The sample of replay `item[0]` (of this dataset's replays) whose window and player the
@@ -75,7 +81,7 @@ class FAXDataset(Dataset):
         idx = int(self.replays[idx])
         # read a random window of the replay
         start, end = int(self.offsets[idx]), int(self.offsets[idx + 1])
-        start += rng.randint(0, end - start - self.window)
+        start += self.window_start(rng, end - start)
         rows = self.frames.read(start, self.window)
         sample_td = convert_ndarray_to_tensordict(
             {name: widen(rows[name], self.frames.codes.get(name)) for name in self.names}
