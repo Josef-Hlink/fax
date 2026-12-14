@@ -79,6 +79,7 @@ class RLConfig:
     save_every: int = 10
     max_iters: int = 1_000_000
     wandb: bool = False
+    wandb_project: str = 'fax26-rl'  # its charts differ from the imitation runs' in fax26
     seed: int = 0
 
 
@@ -503,7 +504,11 @@ def _gpu_worker(
         import wandb
 
         writer = wandb.init(
-            project='fax26', name=rl.name, config=attr.asdict(rl), resume='allow', id=rl.name
+            project=rl.wandb_project,
+            name=rl.name,
+            config=attr.asdict(rl),
+            resume='allow',
+            id=rl.name,
         )
 
     # which rows each model plays, and which rows learn
@@ -512,9 +517,7 @@ def _gpu_worker(
     learn_rows = groups[0]
     seq_len = learner.seq_len
     # the groups that play, in the order of the rows of a frame's outputs
-    played = [
-        (m, g, torch.arange(len(g), device=device)) for m, g in enumerate(groups) if len(g)
-    ]
+    played = [(m, g, torch.arange(len(g), device=device)) for m, g in enumerate(groups) if len(g)]
     order = torch.cat([g for _, g, _ in played])
     order_cpu = order.cpu()
     # where the learner's rows are among them: first, in the order of learn_rows
