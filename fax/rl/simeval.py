@@ -66,12 +66,17 @@ def main() -> None:
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
     parser.add_argument(
-        '--kv-cache', action='store_true', help='Play with a key-value cache (fax/rl/stream.py).'
+        '--kv-cache',
+        nargs='?',
+        const='ab',
+        default='',
+        choices=['a', 'b', 'ab'],
+        help='Play with a key-value cache (fax/rl/stream.py): both agents, or only a or b.',
     )
     parser.add_argument(
         '--fp32',
         action='store_true',
-        help='Play in fp32, as eval does: agents trained in fp32 can play worse in bf16.',
+        help='Play in fp32 with TF32 matmuls, as eval does: fp32 agents can play worse in bf16.',
     )
     args = parser.parse_args()
     assert args.lanes % 2 == 0
@@ -79,8 +84,11 @@ def main() -> None:
     cfg = get_cfg_defaults()
     device = torch.device('cuda')
     torch.manual_seed(args.seed)
+    if args.fp32:
+        torch.set_float32_matmul_precision('high')  # as eval: TF32 matmuls
     models = [load(cfg, args.a, device), load(cfg, args.b, device)]
     infer = [torch.compile(m, mode='default') for m in models]
+    cached = ['a' in args.kv_cache, 'b' in args.kv_cache]
     seq_len = models[0].block_size
     assert models[1].block_size == seq_len, 'the agents differ in seq_len'
 
@@ -155,19 +163,18 @@ def main() -> None:
             win[rows, idx] = inputs[key].to(device)
         n_frames += 1
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=not args.fp32):
-            if args.kv_cache:
-                now = window[rows, idx]
-                out = torch.cat([s.step(now[g]) for s, g in zip(streams, groups)], dim=0)
-            else:
-                out = torch.cat(
-                    [
-                        infer[m](window[g], temperature=1.0)[
-                            torch.arange(len(g), device=device), idx[g]
-                        ]
-                        for m, g in enumerate(groups)
-                    ],
-                    dim=0,
-                )  # type: ignore
+            now = window[rows, idx]
+            out = torch.cat(
+                [
+                    streams[m].step(now[g])
+                    if cached[m]
+                    else infer[m](window[g], temperature=1.0)[
+                        torch.arange(len(g), device=device), idx[g]
+                    ]
+                    for m, g in enumerate(groups)
+                ],
+                dim=0,
+            )  # type: ignore
         env.send(out, order)
         frame = env.frame(0)
         assert frame is not None
