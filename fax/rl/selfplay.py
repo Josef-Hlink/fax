@@ -83,6 +83,11 @@ class RLConfig:
     wandb_project: str = 'fax26-rl'  # its charts differ from the imitation runs' in fax26
     seed: int = 0
     kv_cache: bool = False  # play a frame at a time with a key-value cache (fax/rl/stream.py)
+    # play with the cache and learn on whole rollouts over the same sliding window
+    # (Model.features_sliding), so the policy that learns is exactly the one that played
+    sliding: bool = False
+    precision: str = 'bf16'  # bf16 autocast, or tf32: float32 with TF32 matmuls
+    slide_rows: int = 4  # with sliding: players per minibatch
 
 
 # ------------------------------------------------------------------------------------------
@@ -102,12 +107,15 @@ class ValueNet(nn.Module):
         nn.init.zeros_(self.head[-1].weight)
         nn.init.zeros_(self.head[-1].bias)
 
-    def forward(self, inputs: TensorDict) -> torch.Tensor:
-        return self.head(features(self.body, inputs)).squeeze(-1)
+    def forward(self, inputs: TensorDict, game: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.head(features(self.body, inputs, game)).squeeze(-1)
 
 
-def features(model: Model, inputs: TensorDict) -> torch.Tensor:
-    """The transformer's output for every frame, before the heads (as Model.forward)."""
+def features(model: Model, inputs: TensorDict, game: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """The transformer's output for every frame, before the heads (as Model.forward); with
+    `game`, over a sliding window (Model.features_sliding)."""
+    if game is not None:
+        return model.features_sliding(inputs, game)
     x = model._embed_inputs(inputs)
     x = model.transformer['proj_down'](x)
     for block in model.transformer['h']:
@@ -116,13 +124,18 @@ def features(model: Model, inputs: TensorDict) -> torch.Tensor:
 
 
 def log_probs(
-    model: Model, inputs: TensorDict, actions: TensorDict
+    model: Model, inputs: TensorDict, actions: TensorDict, game: Optional[torch.Tensor] = None
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Log-probability of the actions taken and the entropy of the policy, per frame. Every head
-    is conditioned on the presses of the heads before it, as when playing.
+    is conditioned on the presses of the heads before it, as when playing. With `game`, over a
+    sliding window (Model.forward_sliding).
     """
-    logits = model(inputs, actions)
+    logits = (
+        model(inputs, actions)
+        if game is None
+        else model.forward_sliding(inputs, actions, game=game)
+    )
     logp = torch.zeros(logits.batch_size, device=inputs['gamestate'].device)
     entropy = torch.zeros_like(logp)
     for head in HEADS:
@@ -302,7 +315,7 @@ class Learner:
         (self.run_dir / 'run.json').write_text(json.dumps(info, indent=1))
 
     def autocast(self):
-        return torch.autocast('cuda', dtype=torch.bfloat16)
+        return torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.rl.precision == 'bf16')
 
     def batch(
         self, inputs: TensorDict, actions: TensorDict, items: List[Tuple[int, int, int, int]]
@@ -332,21 +345,32 @@ class Learner:
         """One PPO update from the players' frames: inputs and actions (R, T), rewards (R, T)."""
         rl = self.rl
         R, T = rewards.shape
-        items = [
-            (r, s, f, e)
-            for r in range(R)
-            for s, f, e in windows(game[r], n_context[r], self.seq_len, self.seq_len // 2)
-        ]
+        if rl.sliding:
+            # each player's frames as one sequence; scored from n_context on
+            items = [(r, 0, n_context[r], T) for r in range(R)]
+            per = rl.slide_rows
+        else:
+            items = [
+                (r, s, f, e)
+                for r in range(R)
+                for s, f, e in windows(game[r], n_context[r], self.seq_len, self.seq_len // 2)
+            ]
+            per = rl.minibatch
+
+        def games_of(index) -> Optional[torch.Tensor]:
+            return game[[row for row, _, _ in index]] if rl.sliding else None
+
         # values and old log-probabilities of every scored frame
         values = torch.zeros(R, T, device=self.device)
         old_logp = torch.zeros(R, T, device=self.device)
         self.policy.eval()
         self.value.eval()
         with torch.no_grad(), self.autocast():
-            for i in range(0, len(items), rl.minibatch * 2):
-                x, a, m, index = self.batch(inputs, actions, items[i : i + rl.minibatch * 2])
-                v = self.value(x).float()
-                lp, _ = log_probs(self.policy, x, a)
+            for i in range(0, len(items), per * 2):
+                x, a, m, index = self.batch(inputs, actions, items[i : i + per * 2])
+                g = games_of(index)
+                v = self.value(x, g).float()
+                lp, _ = log_probs(self.policy, x, a, g)
                 for b, (row, first, end) in enumerate(index):
                     sel = m[b]
                     values[row, first:end] = v[b][sel]
@@ -371,8 +395,9 @@ class Learner:
         self.value.train()
         for _ in range(rl.epochs):
             random.shuffle(items)
-            for i in range(0, len(items), rl.minibatch):
-                x, a, m, index = self.batch(inputs, actions, items[i : i + rl.minibatch])
+            for i in range(0, len(items), per):
+                x, a, m, index = self.batch(inputs, actions, items[i : i + per])
+                g = games_of(index)
                 sel_adv = torch.zeros(m.shape, device=self.device)
                 sel_ret = torch.zeros(m.shape, device=self.device)
                 sel_old = torch.zeros(m.shape, device=self.device)
@@ -381,7 +406,7 @@ class Learner:
                     sel_ret[b][m[b]] = returns[row, first:end]
                     sel_old[b][m[b]] = old_logp[row, first:end]
                 with self.autocast():
-                    v = self.value(x).float()
+                    v = self.value(x, g).float()
                 value_loss = ((v - sel_ret) ** 2)[m].mean()
                 self.value_opt.zero_grad(set_to_none=True)
                 value_loss.backward()
@@ -391,7 +416,7 @@ class Learner:
                 if not learn_policy:
                     continue
                 with self.autocast():
-                    lp, ent = log_probs(self.policy, x, a)
+                    lp, ent = log_probs(self.policy, x, a, g)
                 lp, ent = lp.float(), ent.float()
                 ratio = torch.exp(lp - sel_old)
                 surrogate = torch.min(
@@ -548,6 +573,10 @@ def play_and_learn(
     torch.manual_seed(rl.seed)
     random.seed(rl.seed)
     device = torch.device('cuda')
+    assert rl.precision in ('bf16', 'tf32'), f'precision must be bf16 or tf32, not {rl.precision}'
+    if rl.precision == 'tf32':
+        torch.set_float32_matmul_precision('high')
+    amp = rl.precision == 'bf16'
     n = len(seats)
     learner = Learner(rl, cfg, device)
     if resume:
@@ -590,9 +619,10 @@ def play_and_learn(
     streams: List[StreamingPolicy] = []
     row_stream = torch.zeros(2 * n, dtype=torch.long)
     row_pos = torch.zeros(2 * n, dtype=torch.long)
-    if rl.kv_cache:
+    if rl.kv_cache or rl.sliding:
+        dtype = torch.bfloat16 if amp else torch.float32
         for i, (m, g, _) in enumerate(played):
-            streams.append(StreamingPolicy(models[m], len(g), device))
+            streams.append(StreamingPolicy(models[m], len(g), device, dtype))
             row_stream[g.cpu()] = i
             row_pos[g.cpu()] = torch.arange(len(g))
 
@@ -610,7 +640,9 @@ def play_and_learn(
     # what the learner's players saw and did, with up to seq_len frames of the last iteration
     # before as context; the info is per game
     T = rl.rollout
-    C = seq_len - 1
+    # with sliding, enough context for the first new frame to be scored exactly as played, and
+    # for the cache to be rebuilt exactly: n_layers * seq_len
+    C = learner.agent_cfg.model.n_layers * seq_len if rl.sliding else seq_len - 1
     R = len(learn_rows)
     rec_inputs = torch.stack([inputs[learn_rows.cpu()] for _ in range(C + T)], dim=1).to(device)
     widths = models[0].preprocessor.mock_preds_as_tensordict()
@@ -663,7 +695,7 @@ def play_and_learn(
         game_frames += 1
         last_info = info
 
-        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
             if streams:
                 now = window[rows, idx]
                 out = torch.cat([s.step(now[g]) for s, (_, g, _) in zip(streams, played)], dim=0)  # type: ignore
@@ -713,8 +745,14 @@ def play_and_learn(
             if streams:
                 # the learner's cache was made by its old parameters
                 g = played[0][1]
-                with torch.autocast('cuda', dtype=torch.bfloat16):
-                    streams[0].rebuild(window[g], n_frames[g])
+                with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
+                    if rl.sliding:
+                        # the context: the last C frames, now at the front of the records
+                        streams[0].rebuild_sliding(
+                            rec_inputs[:, :C], rec_game[learn_rows % n][:, :C], n_frames[g]
+                        )
+                    else:
+                        streams[0].rebuild(window[g], n_frames[g])
             t = 0
             frames_played = 0
             waited = 0.0

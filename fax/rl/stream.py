@@ -216,6 +216,49 @@ class StreamingPolicy:
             x = block(x)
         self.t.copy_(n_frames)
 
+    @torch.no_grad()
+    def rebuild_sliding(
+        self, frames: TensorDict, game: torch.Tensor, n_frames: torch.Tensor
+    ) -> None:
+        """
+        The cache from scratch with the current parameters, exactly as playing would have made
+        it (Model.features_sliding): `frames` (n, S) are each row's last S frames, the newest
+        last, `game` (n, S) their game ids, `n_frames` (n,) how many frames of its current game
+        each row has played. Exact when S >= n_layers * (L - 1) + L, or when every row's game
+        started within the S frames.
+        """
+        from fax.model import _pad_time, _SlidingWindow
+
+        model = self.model
+        L, S = self.L, frames.shape[1]
+        assert S >= L
+        pad = -S % L
+        g = game
+        if pad:
+            frames = _pad_time(frames, pad)
+            fill = torch.arange(pad, device=g.device) + g.max() + 1
+            g = torch.cat([g, fill.expand(len(g), pad)], dim=1)
+        window = _SlidingWindow(g, L)
+        x = model._embed_inputs(frames)
+        x = model.transformer['proj_down'](x)
+        # the last L real frames: frame numbers in their row's game (older games' come out
+        # negative or too far back, and distances() never lets them be seen)
+        pos = torch.arange(S - L, S, device=x.device)
+        frame = n_frames[:, None] - S + pos[None, :]
+        slot = frame % self.L
+        for i, block in enumerate(model.transformer['h']):
+            attn = block.attn
+            h = block.ln_1(x)
+            _, k, v = attn.c_attn(h[:, S - L : S]).split(attn.n_embd, dim=2)
+            k = k.view(self.n, L, self.H, self.hs).transpose(1, 2)
+            v = v.view(self.n, L, self.H, self.hs).transpose(1, 2)
+            if self.rope:
+                k = self.rotate(k, frame)
+            self.k[i].scatter_(2, slot[:, None, :, None].expand_as(k), k.to(self.k.dtype))
+            self.v[i].scatter_(2, slot[:, None, :, None].expand_as(v), v.to(self.v.dtype))
+            x = block.sliding(x, window)
+        self.t.copy_(n_frames)
+
 
 def _compare() -> None:
     """Head distributions of the cached and the full-window model on the same frames."""
