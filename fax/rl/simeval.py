@@ -68,6 +68,11 @@ def main() -> None:
     parser.add_argument(
         '--kv-cache', action='store_true', help='Play with a key-value cache (fax/rl/stream.py).'
     )
+    parser.add_argument(
+        '--fp32',
+        action='store_true',
+        help='Play in fp32, as eval does: agents trained in fp32 can play worse in bf16.',
+    )
     args = parser.parse_args()
     assert args.lanes % 2 == 0
 
@@ -93,7 +98,8 @@ def main() -> None:
     row_model = torch.tensor([seats[r % n][r // n] for r in range(2 * n)], device=device)
     groups = [torch.nonzero(row_model == m).flatten() for m in range(2)]
     order = torch.cat(groups)
-    streams = [StreamingPolicy(m, len(g), device) for m, g in zip(models, groups)]
+    dtype = torch.float32 if args.fp32 else torch.bfloat16
+    streams = [StreamingPolicy(m, len(g), device, dtype=dtype) for m, g in zip(models, groups)]
     # each row's place in its model's group
     pos = torch.zeros(2 * n, dtype=torch.long, device=device)
     for g in groups:
@@ -148,7 +154,7 @@ def main() -> None:
                 win[full, :-1] = win[full, 1:].clone()
             win[rows, idx] = inputs[key].to(device)
         n_frames += 1
-        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=not args.fp32):
             if args.kv_cache:
                 now = window[rows, idx]
                 out = torch.cat([s.step(now[g]) for s, g in zip(streams, groups)], dim=0)
