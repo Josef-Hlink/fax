@@ -30,9 +30,14 @@ dependencies = [
 peppi = [
     "peppi-py>=0.8.6",
 ]
+sim = [
+    "melee-sim-light",
+]
 
 [tool.uv.sources]
 melee = { git = "https://github.com/vladfi1/libmelee.git", rev = "dev" }
+# a local clone of melee-sim-light on its branch fax-raw-misc (see fax/rl/sim.py)
+melee-sim-light = { path = "../../ext/melee-sim-light" }
 
 [build-system]
 requires = ["hatchling"]

@@ -355,6 +355,9 @@ dependencies = [
 peppi = [
     { name = "peppi-py" },
 ]
+sim = [
+    { name = "melee-sim-light" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -364,6 +367,7 @@ requires-dist = [
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "matplotlib", specifier = ">=3.10.3" },
     { name = "melee", git = "https://github.com/vladfi1/libmelee.git?rev=dev" },
+    { name = "melee-sim-light", marker = "extra == 'sim'", directory = "../../ext/melee-sim-light" },
     { name = "numpy", specifier = "<2.0" },
     { name = "pandas", specifier = ">=2.3.2" },
     { name = "peppi-py", marker = "extra == 'peppi'", specifier = ">=0.8.6" },
@@ -376,7 +380,7 @@ requires-dist = [
     { name = "wandb", specifier = ">=0.19.11" },
     { name = "zstd", specifier = ">=1.5.7.2" },
 ]
-provides-extras = ["peppi"]
+provides-extras = ["peppi", "sim"]
 
 [[package]]
 name = "filelock"
@@ -802,6 +806,24 @@ dependencies = [
     { name = "py-ubjson" },
     { name = "pyenet" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
+]
+
+[[package]]
+name = "melee-sim-light"
+version = "0.0.0"
+source = { directory = "../../ext/melee-sim-light" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "numpy" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "peppi-py" },
+    { name = "pytest" },
+    { name = "zstandard" },
 ]
 
 [[package]]
