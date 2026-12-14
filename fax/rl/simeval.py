@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+A head-to-head of two agents in melee-sim-light (fax/rl/sim.py), to compare with one in Dolphin
+(fax/eval/h2h_stats.py): Fox dittos on Battlefield, half the games with each agent in port 1,
+every game a lane of one batch that plays a fixed number of games, so short games are not
+over-counted. Prints and writes (--out) the win rates with 95% intervals, per port too, the
+stocks left by winners, damage per minute and game length.
+
+An agent is a run name (data/weights/<run>/<run>.pth) or <run>/<weights name> for other weights
+of a run, e.g. rl-masterfox-1/rl-masterfox-1-i0300.
+"""
+
+import argparse
+import json
+import math
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+import torch
+
+from fax.config import CFG, get_cfg_defaults, with_model_cfg
+from fax.model import Model
+from fax.processing.preprocessor import Preprocessor
+from fax.rl.sim import SimEnv, SimGames, SimShards
+
+
+def weights_path(cfg: CFG, agent: str) -> Path:
+    run, _, name = agent.partition('/')
+    return cfg.paths.weights / run / f'{name or run}.pth'
+
+
+def load(cfg: CFG, agent: str, device: torch.device) -> Model:
+    w = weights_path(cfg, agent)
+    agent_cfg = with_model_cfg(cfg, w)
+    model = Model(Preprocessor(agent_cfg, w.with_suffix('.stats.json')), agent_cfg)
+    model.load_state_dict(torch.load(w, map_location='cpu'))
+    return model.to(device).eval()
+
+
+def wilson(wins: int, games: int) -> List[float]:
+    if games == 0:
+        return [0.0, 1.0]
+    z = 1.96
+    p = wins / games
+    centre = (p + z * z / (2 * games)) / (1 + z * z / games)
+    half = z * math.sqrt(p * (1 - p) / games + z * z / (4 * games * games)) / (1 + z * z / games)
+    return [round(centre - half, 4), round(centre + half, 4)]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument('a', help='One agent.')
+    parser.add_argument('b', help='The other.')
+    parser.add_argument('--games', type=int, default=1024)
+    parser.add_argument('--lanes', type=int, default=256, help='Games played at once (even).')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--sim-data', default='data/msl')
+    parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
+    parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
+    args = parser.parse_args()
+    assert args.lanes % 2 == 0
+
+    cfg = get_cfg_defaults()
+    device = torch.device('cuda')
+    torch.manual_seed(args.seed)
+    models = [load(cfg, args.a, device), load(cfg, args.b, device)]
+    infer = [torch.compile(m, mode='default') for m in models]
+    seq_len = models[0].block_size
+    assert models[1].block_size == seq_len, 'the agents differ in seq_len'
+
+    n = args.lanes
+    # lanes [0, n/2): a in port 1; the rest: b in port 1
+    seats: List[Tuple[int, int]] = [(0, 1)] * (n // 2) + [(1, 0)] * (n // 2)
+    quota = math.ceil(args.games / n)
+    sim = (
+        SimShards(n, args.shards, seed=args.seed, data_dir=args.sim_data)
+        if args.shards > 1
+        else SimGames(n, seed=args.seed, data_dir=args.sim_data)
+    )
+    env = SimEnv(sim, [m.preprocessor for m in models], seats)
+
+    row_model = torch.tensor([seats[r % n][r // n] for r in range(2 * n)], device=device)
+    groups = [torch.nonzero(row_model == m).flatten() for m in range(2)]
+    order = torch.cat(groups)
+    frame = env.frame(0)
+    assert frame is not None
+    window = torch.stack([frame[0] for _ in range(seq_len)], dim=-1).to(device)
+    n_frames = torch.zeros(2 * n, dtype=torch.long, device=device)
+    rows = torch.arange(2 * n, device=device)
+
+    done = np.zeros(n, dtype=np.int64)  # games booked per lane
+    frames = np.zeros(n, dtype=np.int64)
+    dealt = np.zeros((n, 2))  # damage dealt this game by port 1 and 2
+    last = frame[1].numpy()
+    games: List[Dict] = []
+    start = time.time()
+    steps = 0
+    while (done < quota).any():
+        inputs, info, new = frame
+        info_np = info.numpy()
+        for w in np.flatnonzero(new.numpy()):
+            n_frames[w::n] = 0
+            if done[w] < quota:
+                p1s, p1p, p2s, p2p = last[w]
+                winner_port = 0 if (p1s, -p1p) > (p2s, -p2p) else 1
+                games.append(
+                    {
+                        'port1': seats[w][0],
+                        'winner': seats[w][winner_port],
+                        'stocks_left': int(max(p1s, p2s)),
+                        'timeout': bool(p1s > 0 and p2s > 0),
+                        'frames': int(frames[w]),
+                        'dealt': [float(dealt[w, seats[w].index(m)]) for m in range(2)],
+                    }
+                )
+                done[w] += 1
+            frames[w] = 0
+            dealt[w] = 0
+        # damage: rises of the other port's percent within a game (percent drops at a death)
+        same = ~new.numpy()
+        rise = np.clip(info_np[:, [3, 1]] - last[:, [3, 1]], 0, None) * same[:, None]
+        dealt += rise
+        frames += 1
+        last = info_np
+
+        full = n_frames >= seq_len
+        idx = n_frames.clamp(max=seq_len - 1)
+        for key, win in window.items():
+            if full.any():
+                win[full, :-1] = win[full, 1:].clone()
+            win[rows, idx] = inputs[key].to(device)
+        n_frames += 1
+        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+            out = torch.cat(
+                [
+                    infer[m](window[g], temperature=1.0)[
+                        torch.arange(len(g), device=device), idx[g]
+                    ]
+                    for m, g in enumerate(groups)
+                ],
+                dim=0,
+            )  # type: ignore
+        env.send(out, order)
+        frame = env.frame(0)
+        assert frame is not None
+        steps += 1
+        if steps % 3600 == 0:
+            print(
+                f'{steps} frames, {int(done.sum())} games, '
+                f'{steps * n / (time.time() - start):.0f} frames/s',
+                flush=True,
+            )
+
+    sim.close()
+    names = [args.a, args.b]
+    summary: Dict = {'games': len(games), 'agents': {}}
+    minutes = np.array([g['frames'] for g in games]) / 3600
+    summary['minutes'] = {
+        'median': round(float(np.median(minutes)), 2),
+        'mean': round(float(minutes.mean()), 2),
+    }
+    summary['timeouts'] = sum(g['timeout'] for g in games)
+    for m, name in enumerate(names):
+        wins = [g for g in games if g['winner'] == m]
+        by_port = {}
+        for port in (1, 2):
+            mine = [g for g in games if (g['port1'] == m) == (port == 1)]
+            won = sum(g['winner'] == m for g in mine)
+            by_port[port] = {'wins': won, 'games': len(mine), 'ci': wilson(won, len(mine))}
+        summary['agents'][name] = {
+            'wins': len(wins),
+            'games': len(games),
+            'win_rate': round(len(wins) / len(games), 4),
+            'ci': wilson(len(wins), len(games)),
+            'by_port': by_port,
+            'stocks_left_when_winning': dict(
+                sorted(Counter(g['stocks_left'] for g in wins).items())
+            ),
+            'damage_per_min': round(sum(g['dealt'][m] for g in games) / minutes.sum(), 1),
+        }
+    summary['frames_per_second'] = round(steps * n / (time.time() - start))
+    print(json.dumps(summary, indent=1))
+    if args.out:
+        args.out.write_text(json.dumps({'summary': summary, 'games': games}, indent=1))
+
+
+if __name__ == '__main__':
+    main()

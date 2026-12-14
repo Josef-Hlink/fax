@@ -10,8 +10,9 @@ Checked against Dolphin (vladfi1's exi-ai build, what eval plays on):
   for visual effects, which the simulator does not run, so from then on a game takes another
   but equally real course (a different tumble animation, for example).
 - Dolphin's pipes and the simulator map a stick value v to the same raw value, round(160 v - 80),
-  so the processed stick the game reports is raw / 80 for every value the agents use. (Eval also
-  clicks L for a full shoulder.)
+  so the processed stick the game reports is raw / 80 for every value the agents use.
+- An analog trigger value sent through Dolphin's pipes never reaches the game: a light shoulder
+  (0.4) does nothing, a full one works only by the L click eval adds. So here too.
 libmelee's hitstun_left is a raw state variable in every action, hitstun only while in hitstun
 (elsewhere timers of Fox's specials, up to a few hundred, which the agents use). Upstream reports
 it only in hitstun. libmelee's shoulders are the trigger after Melee processed it: 0.35 while Z
@@ -25,7 +26,7 @@ One field can still differ from libmelee's:
 
 import csv
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import melee
 import melee_sim as msl
@@ -33,6 +34,7 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 
+from fax.processing.preprocessor import Preprocessor
 from fax.utils.constants import (
     INCLUDED_BUTTONS,
     MELEE_ACTION_ID_TO_INDEX,
@@ -49,6 +51,7 @@ if not (getattr(msl, 'FAX_RAW_MISC', False) and getattr(msl, 'FAX_TRIGGER', Fals
     )
 
 PLAYERS = ('p1', 'p2')
+GAME_FRAMES = 8 * 60 * 60  # the 8-minute timer, from GO
 STAGE_INDEX = MELEE_STAGE_ID_TO_INDEX[melee.Stage.BATTLEFIELD.value]
 
 # action id -> index the model embeds; ids libmelee does not know become UNKNOWN_ANIMATION
@@ -118,6 +121,7 @@ class SimGames:
                 players=players,
                 seed=int(s),
                 stocks=4,
+                max_frame=GAME_FRAMES,
             )
             for s in seeds
         ]
@@ -130,7 +134,9 @@ class SimGames:
         button = heads[:, 0]
         main = STICK_CENTERS[heads[:, 1]]
         c = STICK_CENTERS[heads[:, 2]]
-        shoulder = SHOULDER_CENTERS[heads[:, 3]]
+        # in Dolphin, the analog trigger never reaches the game through the pipes: a light press
+        # does nothing, a full one only by the L click eval adds (send_controller_inputs)
+        shoulder = np.where(SHOULDER_CENTERS[heads[:, 3]] >= 1.0, 1.0, 0.0)
         p['main_stick_x'] = main[:, 0]
         p['main_stick_y'] = main[:, 1]
         p['c_stick_x'] = c[:, 0]
@@ -141,6 +147,8 @@ class SimGames:
         for b, name in _SIM_BUTTON.items():
             p['buttons'][name] = button == INCLUDED_BUTTONS.index(b)
         p['buttons']['L'] |= shoulder >= 1.0
+        # a click reads as a full analog press in Dolphin's replays too
+        p['shoulder'] = np.where(p['buttons']['L'], 1.0, 0.0)
 
     def step(self) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -162,6 +170,11 @@ class SimGames:
 
     def features(self) -> TensorDict:
         """Every lane's current frame in the fields of `extract_eval_gamestate_as_tensordict`."""
+        out = self.feature_arrays()
+        return TensorDict({k: torch.from_numpy(v) for k, v in out.items()}, batch_size=(self.n,))
+
+    def feature_arrays(self) -> Dict[str, np.ndarray]:
+        """`features` as numpy arrays."""
         frame = self.env.current_frame
         out: Dict[str, np.ndarray] = {
             'frame': frame['frame_id'].astype(np.int64),
@@ -196,7 +209,7 @@ class SimGames:
             ):
                 out[f'{p}_{k}'] = s[k].astype(np.float32)
             out.update(self._controller(i, p))
-        return TensorDict({k: torch.from_numpy(v) for k, v in out.items()}, batch_size=(self.n,))
+        return out
 
     def _controller(self, player: int, p: str) -> Dict[str, np.ndarray]:
         """The inputs that made this frame as libmelee reports them: the chosen button, and L too
@@ -230,18 +243,163 @@ class SimGames:
 
     def info(self) -> torch.Tensor:
         """(n, 4): stocks and percents of port 1 and 2, as selfplay's INFO."""
+        return torch.from_numpy(self.info_array())
+
+    def info_array(self) -> np.ndarray:
         s = self.env.current_frame['slots']
-        return torch.from_numpy(
-            np.stack(
-                [
-                    s[:, 0]['stocks'],
-                    np.trunc(s[:, 0]['percent']),
-                    s[:, 1]['stocks'],
-                    np.trunc(s[:, 1]['percent']),
-                ],
-                axis=1,
-            ).astype(np.float32)
-        )
+        return np.stack(
+            [
+                s[:, 0]['stocks'],
+                np.trunc(s[:, 0]['percent']),
+                s[:, 1]['stocks'],
+                np.trunc(s[:, 1]['percent']),
+            ],
+            axis=1,
+        ).astype(np.float32)
 
     def close(self) -> None:
         self.env.close()
+
+
+def _shard(conn, n: int, seed: int, data_dir: Optional[str]) -> None:
+    """A worker of SimShards: steps its own SimGames whenever it is sent the heads to play."""
+    sim = SimGames(n, seed=seed, data_dir=data_dir)
+    try:
+        conn.send((sim.feature_arrays(), sim.info_array(), np.zeros(n, dtype=np.bool_)))
+        while True:
+            heads = conn.recv()
+            if heads is None:
+                break
+            sim.act(0, heads[0])
+            sim.act(1, heads[1])
+            fresh, _ = sim.step()
+            conn.send((sim.feature_arrays(), sim.info_array(), fresh))
+    finally:
+        sim.close()
+
+
+class SimShards:
+    """
+    SimGames split over `shards` worker processes, which step their games at the same time; as
+    SimGames to SimEnv. One process steps about 30,000 frames a second.
+    """
+
+    def __init__(self, n: int, shards: int, seed: int = 0, data_dir: Optional[str] = None) -> None:
+        import multiprocessing as mp
+
+        self.n = n
+        sizes = [n // shards + (i < n % shards) for i in range(shards)]
+        self.bounds = np.cumsum([0, *sizes])
+        ctx = mp.get_context('spawn')  # no CUDA or torch state in the workers
+        self.conns, self.procs = [], []
+        for i, m in enumerate(sizes):
+            parent, child = ctx.Pipe()
+            proc = ctx.Process(
+                target=_shard, args=(child, m, seed * 1000 + i, data_dir), daemon=True
+            )
+            proc.start()
+            self.conns.append(parent)
+            self.procs.append(proc)
+        self.heads = np.zeros((2, n, 4), dtype=np.int64)
+        self._receive()
+
+    def _receive(self) -> None:
+        replies = [c.recv() for c in self.conns]
+        self._features = {k: np.concatenate([r[0][k] for r in replies]) for k in replies[0][0]}
+        self._info = np.concatenate([r[1] for r in replies])
+        self._fresh = np.concatenate([r[2] for r in replies])
+
+    def act(self, player: int, heads: np.ndarray) -> None:
+        self.heads[player] = heads
+
+    def step(self) -> Tuple[np.ndarray, None]:
+        for c, lo, hi in zip(self.conns, self.bounds[:-1], self.bounds[1:]):
+            c.send(self.heads[:, lo:hi].copy())
+        self._receive()
+        return self._fresh, None
+
+    def features(self) -> TensorDict:
+        return TensorDict(
+            {k: torch.from_numpy(v) for k, v in self._features.items()}, batch_size=(self.n,)
+        )
+
+    def info(self) -> torch.Tensor:
+        return torch.from_numpy(self._info)
+
+    def close(self) -> None:
+        for c in self.conns:
+            c.send(None)
+        for p in self.procs:
+            p.join(timeout=10)
+
+
+def one_button(td: TensorDict) -> TensorDict:
+    """
+    `td` without the L click of a full shoulder where another button is held. Eval preprocesses
+    a frame on its own, so the model sees the leftmost button held (a, b, x/y, z, l/r) and the
+    click changes nothing; but preprocessing treats a batch as a sequence when it picks a button,
+    and with one button held per lane at most, each lane gets the one eval would.
+    """
+    td = td.clone()
+    for p in PLAYERS:
+        other = sum(td[f'{p}_button_{b}'] for b in ('a', 'b', 'x', 'y', 'z')) > 0
+        td[f'{p}_button_l'] = td[f'{p}_button_l'] * (~other).long()
+    return td
+
+
+class SimEnv:
+    """
+    SimGames as fax.rl.selfplay's Games: game w's port 1 is row w, port 2 row n + w, each
+    preprocessed by its model's preprocessor. `preprocessors[m]` is model m's, `seats[w]` the
+    models in game w.
+    """
+
+    def __init__(
+        self,
+        sim: 'SimGames | SimShards',
+        preprocessors: Sequence[Preprocessor],
+        seats: Sequence[Tuple[int, int]],
+    ) -> None:
+        self.sim = sim
+        n = sim.n
+        assert len(seats) == n
+        # models that preprocess alike share the work (the learner and the agent it started from)
+        self.unique: List[Preprocessor] = []
+        of_model = []
+        for pre in preprocessors:
+            same = [
+                i
+                for i, u in enumerate(self.unique)
+                if u.stats == pre.stats and u.input_config == pre.input_config
+            ]
+            if not same:
+                self.unique.append(pre)
+                same = [len(self.unique) - 1]
+            of_model.append(same[0])
+        self.row_pre = torch.tensor([of_model[seats[r % n][r // n]] for r in range(2 * n)])
+        self.fresh = torch.zeros(n, dtype=torch.bool)
+
+    def frame(self, timeout: float) -> Optional[Tuple[TensorDict, torch.Tensor, torch.Tensor]]:
+        td = one_button(self.sim.features())
+        inputs: Optional[TensorDict] = None
+        for k, pre in enumerate(self.unique):
+            x = torch.cat([pre.preprocess_inputs(td, 'p1'), pre.preprocess_inputs(td, 'p2')])
+            if inputs is None:
+                inputs = x
+            else:
+                assert x['gamestate'].shape == inputs['gamestate'].shape, 'inputs differ in width'
+                inputs[self.row_pre == k] = x[self.row_pre == k]
+        assert inputs is not None
+        return inputs, self.sim.info(), self.fresh
+
+    def send(self, out: TensorDict, rows: torch.Tensor) -> None:
+        n = self.sim.n
+        chosen = torch.stack(
+            [out[h].argmax(-1) for h in ('buttons', 'main_stick', 'c_stick', 'shoulder')], dim=-1
+        )
+        heads = np.empty((2 * n, 4), dtype=np.int64)
+        heads[rows.cpu().numpy()] = chosen.cpu().numpy()
+        self.sim.act(0, heads[:n])
+        self.sim.act(1, heads[n:])
+        fresh, _ = self.sim.step()
+        self.fresh = torch.from_numpy(fresh.astype(np.bool_))
