@@ -26,9 +26,11 @@ with their model config and stats, so run_eval plays them (--p1-type <name> --p1
 """
 
 import argparse
+import copy
 import json
 import random
 import shutil
+import threading
 import time
 import traceback
 from collections import deque
@@ -92,6 +94,9 @@ class RLConfig:
     # agent at first; every league_every iterations the stalest becomes the learner as it is
     league: int = 0
     league_every: int = 20
+    # with sliding: learn in a thread while the next rollout plays, played by a copy of the
+    # policy one update behind; the old log-probabilities come from the weights that played
+    overlap: bool = False
 
 
 def opponents(rl: RLConfig) -> List[str]:
@@ -322,6 +327,13 @@ class Learner:
         self.value = ValueNet(value_body).to(device)
         # with sliding: the passes over whole rollouts, compiled (they share the parameters)
         self.policy_fwd = torch.compile(self.policy.forward_sliding) if rl.sliding else None
+        # with overlap: the weights that played the rollout being learned from
+        self.behaviour: Optional[Model] = None
+        self.behaviour_fwd = None
+        if rl.overlap:
+            assert rl.sliding, 'overlap needs sliding'
+            self.behaviour = copy.deepcopy(self.policy).eval()
+            self.behaviour_fwd = torch.compile(self.behaviour.forward_sliding)
         self.value_fwd = torch.compile(self.value) if rl.sliding else self.value
         self.opt = torch.optim.AdamW(self.policy.parameters(), lr=rl.lr, weight_decay=0.0)
         self.value_opt = torch.optim.AdamW(
@@ -382,17 +394,22 @@ class Learner:
         def games_of(index) -> Optional[torch.Tensor]:
             return game[[row for row, _, _ in index]] if rl.sliding else None
 
-        # values and old log-probabilities of every scored frame
+        # values and old log-probabilities of every scored frame: those of the policy that played
         values = torch.zeros(R, T, device=self.device)
         old_logp = torch.zeros(R, T, device=self.device)
         self.policy.eval()
         self.value.eval()
+        played, played_fwd = (
+            (self.behaviour, self.behaviour_fwd)
+            if self.behaviour is not None
+            else (self.policy, self.policy_fwd)
+        )
         with torch.no_grad(), self.autocast():
             for i in range(0, len(items), per * 2):
                 x, a, m, index = self.batch(inputs, actions, items[i : i + per * 2])
                 g = games_of(index)
                 v = self.value_fwd(x, g).float()
-                lp, _ = log_probs(self.policy, x, a, g, self.policy_fwd)
+                lp, _ = log_probs(played, x, a, g, played_fwd)
                 for b, (row, first, end) in enumerate(index):
                     sel = m[b]
                     values[row, first:end] = v[b][sel]
@@ -606,7 +623,10 @@ def play_and_learn(
         learner.resume()
         logger.info(f'Resumed at iteration {learner.iteration}')
     anchors = [load_agent(cfg, a, device)[0].eval() for a in opponent_runs(rl)]
-    models: List[Model] = [learner.policy, *anchors]
+    # what plays the learner's seats: the policy itself, or with overlap a copy of it, as it
+    # was before the update under way
+    actor = copy.deepcopy(learner.policy).eval() if rl.overlap else learner.policy
+    models: List[Model] = [actor, *anchors]
     names = ['learner', *opponents(rl)]
     # the league's slots, and the iteration of the learner each holds
     league = models[1 + len(rl.anchors) :]
@@ -650,8 +670,12 @@ def play_and_learn(
     row_pos = torch.zeros(2 * n, dtype=torch.long)
     if rl.kv_cache or rl.sliding:
         dtype = torch.bfloat16 if amp else torch.float32
+        # play draws from a generator of its own: torch.compile, compiling the learner (in a
+        # thread, with overlap), saves and later restores the global one
+        sampling = torch.Generator(device).manual_seed(rl.seed)
         for i, (m, g, _) in enumerate(played):
             streams.append(StreamingPolicy(models[m], len(g), device, dtype))
+            streams[-1].generator = sampling
             row_stream[g.cpu()] = i
             row_pos[g.cpu()] = torch.arange(len(g))
 
@@ -705,6 +729,10 @@ def play_and_learn(
     frames_played = 0
     clock = time.time()
     waited = 0.0
+    # with overlap: the update under way, on a CUDA stream of its own
+    pending: Optional[Background] = None
+    compiled = {False: False, True: False}  # value-only and policy updates, compiled yet
+    learn_stream = torch.cuda.Stream(device) if rl.overlap else None
     while frame is not None:
         inputs, info, new = frame
         for w in torch.nonzero(new).flatten().tolist():
@@ -751,27 +779,66 @@ def play_and_learn(
         frames_played += n
 
         if t >= T:
-            if learn(
-                rl,
-                learner,
-                writer,
-                results,
-                self_lengths,
-                rec_inputs,
-                rec_actions,
-                rec_info,
-                rec_game,
-                learn_rows,
-                n,
-                C,
-                T,
-                frames_played,
-                clock,
-                waited,
-                stop_file,
+            rec = (rec_inputs, rec_actions, rec_info, rec_game)
+            if rl.overlap:
+                # the update under way (from the rollout before) has to end first
+                join_start = time.time()
+                stats = pending.wait() if pending is not None else None
+                pending = None
+                learn_wait = time.time() - join_start
+                if stats is not None:
+                    stats['learn_wait'] = learn_wait
+                    if report(
+                        rl,
+                        learner,
+                        writer,
+                        results,
+                        self_lengths,
+                        stats,
+                        frames_played,
+                        clock,
+                        waited,
+                        join_start,
+                        stop_file,
+                    ):
+                        break
+                # learn from this rollout in the background: from copies, as the records go on
+                snapshot = tuple(x.clone() for x in rec)
+                shift_context(rec, C, T)
+                learner.behaviour.load_state_dict(actor.state_dict())  # type: ignore
+                actor.load_state_dict(learner.policy.state_dict())
+                pending = Background(
+                    learn_stream, update_from, rl, learner, snapshot, learn_rows, n, C
+                )
+                policy_update = learner.iteration >= rl.value_warmup
+                if not compiled[policy_update]:
+                    # this update compiles new graphs (this process's first, its first policy
+                    # update); torch.compile is not thread-safe, so play waits for it
+                    pending.thread.join()
+                    compiled[policy_update] = compiled[False] = True
+            else:
+                learn_start = time.time()
+                stats = update_from(rl, learner, rec, learn_rows, n, C)
+                if report(
+                    rl,
+                    learner,
+                    writer,
+                    results,
+                    self_lengths,
+                    stats,
+                    frames_played,
+                    clock,
+                    waited,
+                    learn_start,
+                    stop_file,
+                ):
+                    break
+                shift_context(rec, C, T)
+            if (
+                rl.league
+                and learner.iteration % rl.league_every == 0
+                and learner.iteration not in league_iteration
             ):
-                break
-            if rl.league and learner.iteration % rl.league_every == 0:
                 # the stalest slot becomes the learner as it is now; its games go on, and its
                 # cache, made by the old parameters, is gone from the window within n_layers *
                 # seq_len frames (the opponent is frozen, so nothing learns from that mismatch)
@@ -801,41 +868,54 @@ def play_and_learn(
         wait_start = time.perf_counter()
         frame = games.frame(30.0)
         waited += time.perf_counter() - wait_start
+    if pending is not None:
+        pending.wait()
     learner.save('last')
     if writer is not None:
         writer.finish()
 
 
-def learn(
-    rl: RLConfig,
-    learner: Learner,
-    writer,
-    results: Dict[str, deque],
-    self_lengths: deque,
-    rec_inputs: TensorDict,
-    rec_actions: TensorDict,
-    rec_info: torch.Tensor,
-    rec_game: torch.Tensor,
-    learn_rows: torch.Tensor,
-    n: int,
-    C: int,
-    T: int,
-    frames_played: int,
-    clock: float,
-    waited: float,
-    stop_file: Path,
-) -> bool:
-    """
-    One iteration's update from the recorded frames, its logging and saving; the last C frames
-    then become the next iteration's context. True if the run should stop.
-    """
+class Background:
+    """`fn(*args)` in a thread, on CUDA stream `stream`; `wait` gives its result, once the
+    caller's stream has caught up with it."""
+
+    def __init__(self, stream: torch.cuda.Stream, fn, *args) -> None:
+        self.stream = stream
+        self.result = None
+        self.error: Optional[BaseException] = None
+        stream.wait_stream(torch.cuda.current_stream())  # what it reads is written by now
+
+        def run() -> None:
+            try:
+                with torch.cuda.stream(stream):
+                    self.result = fn(*args)
+            except BaseException as e:  # raised again in wait
+                self.error = e
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def wait(self):
+        self.thread.join()
+        torch.cuda.current_stream().wait_stream(self.stream)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def update_from(
+    rl: RLConfig, learner: Learner, rec: tuple, learn_rows: torch.Tensor, n: int, C: int
+) -> Dict[str, float]:
+    """One PPO update from a rollout's records: inputs and actions of the learner's rows, info
+    and game ids of every game, the first C frames context."""
+    rec_inputs, rec_actions, rec_info, rec_game = rec
     device = rec_info.device
     learn_start = time.time()
-    R = len(learn_rows)
+    R, CT = rec_inputs.shape
     games_of = learn_rows % n
     seat_of = learn_rows // n
-    rewards = torch.zeros(R, C + T, device=device)
-    dones = torch.zeros(R, C + T, dtype=torch.bool, device=device)
+    rewards = torch.zeros(R, CT, device=device)
+    dones = torch.zeros(R, CT, dtype=torch.bool, device=device)
     for r in range(R):
         rewards[r], dones[r] = rewards_and_dones(
             rec_info[games_of[r]], rec_game[games_of[r]], int(seat_of[r])
@@ -859,9 +939,27 @@ def learn(
         [C - lo] * R,
     )
     stats['learn_seconds'] = time.time() - learn_start
+    return stats
+
+
+def report(
+    rl: RLConfig,
+    learner: Learner,
+    writer,
+    results: Dict[str, deque],
+    self_lengths: deque,
+    stats: Dict[str, float],
+    frames_played: int,
+    clock: float,
+    waited: float,
+    play_end: float,
+    stop_file: Path,
+) -> bool:
+    """An update's stats with the rollout's, logged; saves when due. True if the run should
+    stop."""
     stats['fps'] = frames_played / (time.time() - clock)
     # the share of the playing time spent in the games (the rest is the GPU's)
-    stats['wait_share'] = waited / max(learn_start - clock, 1e-9)
+    stats['wait_share'] = waited / max(play_end - clock, 1e-9)
     stats['iteration'] = learner.iteration
     for a, res in results.items():
         if res:
@@ -880,17 +978,20 @@ def learn(
         writer.log(stats, step=learner.iteration)
     if learner.iteration % rl.save_every == 0:
         learner.save()
+    if stop_file.exists() or learner.iteration >= rl.max_iters:
+        logger.info(f'Stopping at iteration {learner.iteration}')
+        return True
+    return False
 
-    # the last C frames are the next iteration's context
+
+def shift_context(rec: tuple, C: int, T: int) -> None:
+    """The last C frames of the records become the next rollout's context."""
+    rec_inputs, rec_actions, rec_info, rec_game = rec
     rec_inputs[:, :C] = rec_inputs[:, T:].clone()
     for h in HEADS:
         rec_actions[h][:, :C] = rec_actions[h][:, T:].clone()
     rec_info[:, :C] = rec_info[:, T:].clone()
     rec_game[:, :C] = rec_game[:, T:].clone()
-    if stop_file.exists() or learner.iteration >= rl.max_iters:
-        logger.info(f'Stopping at iteration {learner.iteration}')
-        return True
-    return False
 
 
 # ------------------------------------------------------------------------------------------

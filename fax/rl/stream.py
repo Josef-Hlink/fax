@@ -12,6 +12,7 @@ how far apart the two are.
 """
 
 import math
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -31,7 +32,9 @@ def _one_frame(inputs: TensorDict) -> TensorDict:
     return out
 
 
-def _sample_heads(model: Model, x: torch.Tensor, temperature: float) -> TensorDict:
+def _sample_heads(
+    model: Model, x: torch.Tensor, temperature: float, generator: Optional[torch.Generator] = None
+) -> TensorDict:
     """
     model._decode_autoregressive without targets, sampling by Gumbel-max (the argmax of the
     logits plus Gumbel noise is a draw from their softmax) rather than torch.distributions,
@@ -47,7 +50,7 @@ def _sample_heads(model: Model, x: torch.Tensor, temperature: float) -> TensorDi
     previous: list = []
     for name, head in heads.items():
         logits = head(torch.cat([x, *previous], dim=-1))
-        u = torch.rand(logits.shape, device=logits.device).clamp(1e-20, 1.0)
+        u = torch.rand(logits.shape, device=logits.device, generator=generator).clamp(1e-20, 1.0)
         index = (logits.float() / temperature - torch.log(-torch.log(u))).argmax(-1)
         chosen = F.one_hot(index, logits.shape[-1]).to(x.dtype)
         outputs[name] = (chosen - 1) * 1e4
@@ -85,6 +88,8 @@ class StreamingPolicy:
         self.t = torch.zeros(n, dtype=torch.long, device=device)
         self.slots = torch.arange(self.L, device=device)
         self.rows = torch.arange(n, device=device)
+        # what the presses are drawn with (None: torch's global generator)
+        self.generator: Optional[torch.Generator] = None
 
     def rotate(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """RoPE as the model's: x (n, H, P, hs) at frame numbers pos (n, P)."""
@@ -160,7 +165,7 @@ class StreamingPolicy:
         self.t += 1
         if not heads:
             return x
-        return _sample_heads(model, x, temperature)[:, 0]
+        return _sample_heads(model, x, temperature, self.generator)[:, 0]
 
     @torch.no_grad()
     def graphed(self, example: TensorDict, temperature: float = 1.0):
@@ -179,6 +184,8 @@ class StreamingPolicy:
                 self.step(static_in, temperature)
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
+        if self.generator is not None:
+            graph.register_generator_state(self.generator)
         with torch.cuda.graph(graph):
             static_out = self.step(static_in, temperature)
         self.t.copy_(t0)
