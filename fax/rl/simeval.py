@@ -9,7 +9,7 @@ over-counted. Prints and writes (--out) the win rates with 95% intervals, per po
 stocks left by winners, damage per minute and game length.
 
 An agent is a run name (data/weights/<run>/<run>.pth) or <run>/<weights name> for other weights
-of a run, e.g. rl-masterfox-1/rl-masterfox-1-i0300.
+of a run, e.g. rl-overnight-5h/rl-overnight-5h-i0300.
 """
 
 import argparse
