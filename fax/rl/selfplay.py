@@ -88,6 +88,20 @@ class RLConfig:
     sliding: bool = False
     precision: str = 'bf16'  # bf16 autocast, or tf32: float32 with TF32 matmuls
     slide_rows: int = 4  # with sliding: players per minibatch
+    # a league of the learner's own past selves: this many more frozen opponents, all the start
+    # agent at first; every league_every iterations the stalest becomes the learner as it is
+    league: int = 0
+    league_every: int = 20
+
+
+def opponents(rl: RLConfig) -> List[str]:
+    """Names of the frozen opponents, in seat order: the anchors, then the league's slots."""
+    return [*rl.anchors, *[f'league-{k}' for k in range(rl.league)]]
+
+
+def opponent_runs(rl: RLConfig) -> List[str]:
+    """Run names to load the opponents from: a league slot starts as the start agent."""
+    return [*rl.anchors, *[rl.start] * rl.league]
 
 
 # ------------------------------------------------------------------------------------------
@@ -591,9 +605,15 @@ def play_and_learn(
     if resume:
         learner.resume()
         logger.info(f'Resumed at iteration {learner.iteration}')
-    anchors = [load_agent(cfg, a, device)[0].eval() for a in rl.anchors]
+    anchors = [load_agent(cfg, a, device)[0].eval() for a in opponent_runs(rl)]
     models: List[Model] = [learner.policy, *anchors]
-    names = ['learner', *rl.anchors]
+    names = ['learner', *opponents(rl)]
+    # the league's slots, and the iteration of the learner each holds
+    league = models[1 + len(rl.anchors) :]
+    league_iteration = [learner.iteration] * rl.league
+    if resume:
+        for slot in league:
+            slot.load_state_dict(learner.policy.state_dict())
     # playing runs compiled, as in eval; the compiled learner shares its parameters, so every
     # update shows up in play
     infer = []
@@ -663,7 +683,7 @@ def play_and_learn(
     rec_game = torch.full((n, C + T), -1, dtype=torch.long, device=device)
 
     # results of finished games: per game, (learner seat(s), opponent)
-    results: Dict[str, deque] = {a: deque(maxlen=200) for a in rl.anchors}
+    results: Dict[str, deque] = {a: deque(maxlen=200) for a in opponents(rl)}
     self_lengths: deque = deque(maxlen=200)
     last_info = torch.zeros(n, len(INFO))
     game_frames = torch.zeros(n, dtype=torch.long)
@@ -751,6 +771,17 @@ def play_and_learn(
                 stop_file,
             ):
                 break
+            if rl.league and learner.iteration % rl.league_every == 0:
+                # the stalest slot becomes the learner as it is now; its games go on, and its
+                # cache, made by the old parameters, is gone from the window within n_layers *
+                # seq_len frames (the opponent is frozen, so nothing learns from that mismatch)
+                k = (learner.iteration // rl.league_every - 1) % rl.league
+                league[k].load_state_dict(learner.policy.state_dict())
+                results[f'league-{k}'].clear()
+                league_iteration[k] = learner.iteration
+                logger.info(
+                    f'league: slot {k} is now iteration {learner.iteration}; {league_iteration}'
+                )
             if streams:
                 # the learner's cache was made by its old parameters
                 g = played[0][1]
@@ -836,6 +867,9 @@ def learn(
         if res:
             stats[f'win_rate_vs/{a}'] = float(np.mean(res))
             stats[f'games_vs/{a}'] = len(res)
+    past = [x for a, res in results.items() if a.startswith('league-') for x in res]
+    if past:
+        stats['win_rate_vs/league'] = float(np.mean(past))
     if self_lengths:
         stats['self_game_minutes'] = float(np.mean(self_lengths))
     logger.info(
@@ -915,12 +949,12 @@ def main() -> None:
     logger.info(f'RL config: {attr.asdict(rl)}')
     mp.set_start_method('spawn', force=True)
 
-    seats = seat_plan(rl.n_workers, rl.n_self, len(rl.anchors))
-    run_names = [rl.start, *rl.anchors]
+    seats = seat_plan(rl.n_workers, rl.n_self, len(opponents(rl)))
+    run_names = [rl.start, *opponent_runs(rl)]
     weights = [cfg.paths.weights / r / f'{r}.pth' for r in run_names]
     pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
     assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
-    seat_names = ['learner', *rl.anchors]
+    seat_names = ['learner', *opponents(rl)]
     logger.info('Seats: ' + ', '.join(f'{seat_names[a]} v {seat_names[b]}' for a, b in seats))
 
     n = rl.n_workers

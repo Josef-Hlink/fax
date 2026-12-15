@@ -19,7 +19,7 @@ from loguru import logger
 
 from fax.config import get_cfg_defaults, setup_logger, with_model_cfg
 from fax.processing.preprocessor import Preprocessor
-from fax.rl.selfplay import parse_config, play_and_learn, seat_plan
+from fax.rl.selfplay import opponent_runs, opponents, parse_config, play_and_learn, seat_plan
 from fax.rl.sim import SimEnv, SimGames, SimShards
 
 
@@ -40,8 +40,8 @@ def main() -> None:
     setup_logger(Path(cfg.paths.logs) / 'simplay.log')
     logger.info(f'RL config (simulator): {attr.asdict(rl)}')
 
-    seats = seat_plan(rl.n_workers, rl.n_self, len(rl.anchors))
-    run_names = [rl.start, *rl.anchors]
+    seats = seat_plan(rl.n_workers, rl.n_self, len(opponents(rl)))
+    run_names = [rl.start, *opponent_runs(rl)]
     weights = [cfg.paths.weights / r / f'{r}.pth' for r in run_names]
     pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
     assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
