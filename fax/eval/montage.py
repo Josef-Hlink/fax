@@ -7,7 +7,10 @@ Cut the best highlights (see highlights.py) into one mp4 of about a given length
 Every clip is rendered by Slippi's playback Dolphin, which can dump the frames and the audio
 of a part of a replay, on a virtual display: no desktop is needed. ffmpeg puts the picture,
 in its own 4:3, next to a panel that says what happens, and joins the clips between a title
-card and an end card.
+card and an end card. A clip is never cut short: it runs from the start to the end that
+highlights.py gives it, or it is left out. With --music, the clips are rendered without the
+game's music (Slippi's "Game Music OFF" code), and one track runs under the whole montage
+instead of starting over with every clip.
 """
 
 import argparse
@@ -17,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,8 +28,13 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 FIRST_FRAME = -123  # game frame number of a replay's first frame
-MAX_CLIP_FRAMES = 20 * 60
+MAX_CLIP_FRAMES = 20 * 60  # a longer highlight is left out, rather than cut
 MIN_CLIP_FRAMES = int(4.5 * 60)  # shorter is over before one sees what happens
+# dolphin is asked for this many frames past the clip: the last few of a dump are often lost
+# or damaged
+DUMP_EXTRA_FRAMES = 12
+DUMP_SLACK_FRAMES = 3  # a dump this much short is still good: a clip that ends with the game
+DUMP_TRIES = 3
 FPS = 60
 WIDTH, HEIGHT = 1280, 720
 PICTURE_WIDTH = 960  # the game's 4:3 at the full height; the panel takes the rest
@@ -78,10 +87,13 @@ VSync = False
 
 
 def clip_frames(highlight: Dict[str, Any]) -> tuple[int, int]:
-    """The first and last replay frame of a highlight's clip: a short one starts earlier."""
+    """
+    The first and last replay frame of a highlight's clip. A short one starts earlier, but not
+    so early that it shows the end of the stock before; a long one is never cut.
+    """
     start, end = highlight['start_frame'], highlight['end_frame']
-    start = min(start, end - MIN_CLIP_FRAMES)
-    return max(0, start, end - MAX_CLIP_FRAMES), end
+    earliest = highlight.get('earliest_frame', 0)
+    return max(0, earliest, min(start, end - MIN_CLIP_FRAMES)), end
 
 
 def clip_seconds(highlight: Dict[str, Any]) -> float:
@@ -98,12 +110,17 @@ def pick(
     """
     The best highlights, about `seconds` of them in all, in the order to show them. Every kind
     gets its share of the time, the agents about the same number of clips, and no game more
-    than one clip. `names(h)` gives the names of the two players of highlight h.
+    than one clip; none longer than MAX_CLIP_FRAMES. `names(h)` gives the names of the two
+    players of highlight h. Each one picked says why in `why`: its rank among its kind.
     """
     by_kind = {
         kind: sorted((h for h in highlights if h['kind'] == kind), key=lambda h: -h['score'])
         for kind in share
     }
+    for kind, of_kind in by_kind.items():
+        for rank, h in enumerate(of_kind):
+            h['why'] = f'#{rank + 1} of {len(of_kind)} {kind}s by score'
+        by_kind[kind] = [h for h in of_kind if clip_seconds(h) <= MAX_CLIP_FRAMES / FPS]
     used = {kind: 0.0 for kind in share}
     clips: Dict[str, int] = {}
     games: set = set()
@@ -130,6 +147,8 @@ def pick(
         # the kind furthest behind its share of the time
         kind = min(open_kinds, key=lambda k: used[k] / share[k])
         h = max((h for h in by_kind[kind] if h['file'] not in games), key=credit)
+        if total + clip_seconds(h) / 2 > seconds:
+            break  # it would run over by more than it fills
         picked.append(h)
         games.add(h['file'])
         clips[who(h)] = clips.get(who(h), 0) + 1
@@ -209,10 +228,42 @@ def panel_filters(highlight: Dict[str, Any], names: List[str], tmp: Path, font: 
     return filters
 
 
+def wait_until_written(path: Path, quiet: float = 2.0, most: float = 120.0) -> None:
+    """Wait until `path` has stopped growing for `quiet` seconds, or for `most` in all."""
+    size, still, waited = -1, 0.0, 0.0
+    while still < quiet and waited < most:
+        time.sleep(0.25)
+        waited += 0.25
+        now = path.stat().st_size if path.exists() else -1
+        still = still + 0.25 if now == size else 0.0
+        size = now
+
+
+def dumped_frames(video: Path) -> int:
+    """How many frames a dump covers, the ones dolphin skipped (a gap in time) included."""
+    out = subprocess.run(
+        ['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts']
+        + ['-of', 'csv=p=0', video.as_posix()],
+        capture_output=True,
+        text=True,
+    ).stdout
+    stamps = [int(x) for x in out.split() if x.strip().lstrip('-').isdigit()]
+    return max(stamps) + 1 if stamps else 0
+
+
 def render_clip(
-    highlight: Dict[str, Any], out: Path, playback: Path, iso: Path, names: List[str], font: str
+    highlight: Dict[str, Any],
+    out: Path,
+    playback: Path,
+    iso: Path,
+    names: List[str],
+    font: str,
+    music_off: bool = False,
 ) -> bool:
-    """Render one highlight to an mp4 with its panel. Returns whether that worked."""
+    """
+    Render one highlight to an mp4 with its panel, with the game's music unless `music_off`.
+    Returns whether that worked.
+    """
     if not Path(highlight['file']).exists():
         logger.warning(f'{highlight["file"]} is gone')  # dolphin would wait for it forever
         return False
@@ -222,11 +273,17 @@ def render_clip(
         (tmp / 'user' / 'Config').mkdir(parents=True)
         (tmp / 'user' / 'Config' / 'Dolphin.ini').write_text(DOLPHIN_INI)
         (tmp / 'user' / 'Config' / 'GFX.ini').write_text(GFX_INI)
+        if music_off:
+            # one of the optional codes Slippi's playback build ships (Sys/GameSettings)
+            (tmp / 'user' / 'GameSettings').mkdir()
+            (tmp / 'user' / 'GameSettings' / 'GALE01.ini').write_text(
+                '[Gecko_Enabled]\n$Optional: Game Music OFF\n'
+            )
         queue = [
             {
                 'path': highlight['file'],
                 'startFrame': start + FIRST_FRAME,
-                'endFrame': end + FIRST_FRAME,
+                'endFrame': end + DUMP_EXTRA_FRAMES + FIRST_FRAME,
             }
         ]
         comm = {
@@ -261,21 +318,28 @@ def render_clip(
             text=True,
             start_new_session=True,
         )
+        video = tmp / 'user' / 'Dump' / 'Frames' / 'framedump0.avi'
         try:
             assert process.stdout is not None
             for line in process.stdout:
                 if '[NO_GAME]' in line:
                     break
+            # the replay is over, but the frames are written behind it: hundreds of them when
+            # the machine is busy, which killing dolphin now would lose, cutting the clip short
+            wait_until_written(video)
         finally:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait()
 
-        video = tmp / 'user' / 'Dump' / 'Frames' / 'framedump0.avi'
         audio = [
             f for f in (tmp / 'user' / 'Dump' / 'Audio').glob('*.wav') if f.stat().st_size > 10_000
         ]
         if not video.exists():
             logger.warning(f'No frames dumped for {out.name}')
+            return False
+        dumped = dumped_frames(video)
+        if dumped < end - start - DUMP_SLACK_FRAMES:
+            logger.warning(f'Only {dumped} of {end - start} frames dumped for {out.name}')
             return False
 
         seconds = (end - start) / FPS
@@ -359,18 +423,49 @@ def render_card(lines: List[str], out: Path, font: str, seconds: float = CARD_SE
         subprocess.run(command, check=True)
 
 
-def join(clips: List[Path], out: Path, crf: int, width: int) -> None:
+def duration(path: Path) -> float:
+    """Seconds of a media file, by ffprobe."""
+    out = subprocess.run(
+        ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return float(out)
+
+
+def join(
+    clips: List[Path],
+    out: Path,
+    crf: int,
+    width: int,
+    music: Optional[Path] = None,
+    music_volume: float = 0.45,
+) -> None:
     """
     Join the clips by decoding and encoding again: copying the streams one after the other
     leaves the sound of every clip a little shorter or longer than its picture, and players
-    disagree on what to do with that.
+    disagree on what to do with that. With `music`, it plays under all of them, from its
+    start, looped if it is too short, fading out with the last clip.
     """
     command = ['ffmpeg', '-v', 'error', '-y']
     for clip in clips:
         command += ['-i', clip.as_posix()]
     streams = ''.join(f'[{i}:v][{i}:a]' for i in range(len(clips)))
-    graph = f'{streams}concat=n={len(clips)}:v=1:a=1[j][a]'
+    graph = f'{streams}concat=n={len(clips)}:v=1:a=1[j][sfx]'
     graph += f';[j]scale={width}:-2[v]' if width != WIDTH else ';[j]null[v]'
+    if music is None:
+        graph += ';[sfx]anull[a]'
+    else:
+        total = sum(map(duration, clips))
+        fade = max(0.0, total - CARD_SECONDS)
+        command += ['-stream_loop', '-1', '-i', music.as_posix()]
+        graph += (
+            f';[{len(clips)}:a]aresample=48000,aformat=channel_layouts=stereo,'
+            f'volume={music_volume},atrim=0:{total:.3f},'
+            f'afade=t=out:st={fade:.3f}:d={CARD_SECONDS}[m]'
+            ';[sfx][m]amix=inputs=2:duration=first:normalize=0[a]'
+        )
     command += ['-filter_complex', graph]
     command += [
         '-map',
@@ -389,6 +484,21 @@ def join(clips: List[Path], out: Path, crf: int, width: int) -> None:
     subprocess.run(command, check=True)
 
 
+def notes(shown: List[tuple[Dict[str, Any], Path]], names: Any, first: float) -> str:
+    """A table of the clips: where each starts in the montage, what happens and why it is in."""
+    lines = ['| at | clip | who | what | why |', '|---|---|---|---|---|']
+    at = first
+    for h, clip in shown:
+        start, end = clip_frames(h)
+        who = names(h)[h['attacker']]
+        lines.append(
+            f'| {int(at // 60)}:{at % 60:04.1f} | {clip.stem} | {who} | {h["text"]} '
+            f'({(end - start) / FPS:.1f} s) | {h.get("why", "")}, score {h["score"]:.0f} |'
+        )
+        at += duration(clip)
+    return '\n'.join(lines) + '\n'
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('highlights', type=Path, help='JSON file written by highlights.py.')
@@ -404,6 +514,12 @@ if __name__ == '__main__':
         '--minutes', type=float, default=5.0, help='About how long the montage runs.'
     )
     parser.add_argument('--names', nargs=2, default=None, help='Names of player 1 and 2.')
+    parser.add_argument(
+        '--only', default=None, help="Only this player's highlights (a name, before --alias)."
+    )
+    parser.add_argument(
+        '--kinds', nargs='*', default=list(SHARE), help='The kinds of highlight to show.'
+    )
     parser.add_argument(
         '--alias',
         nargs='*',
@@ -421,6 +537,22 @@ if __name__ == '__main__':
     parser.add_argument('--n-workers', type=int, default=3, help='Clips to render at once.')
     parser.add_argument('--dry-run', action='store_true', help='Only list the clips it would pick.')
     parser.add_argument('--font', default=None, help='Font file for the captions.')
+    parser.add_argument(
+        '--music',
+        type=Path,
+        default=None,
+        help=(
+            "One track to play under the whole montage, in place of the game's music, which "
+            "would start over with every clip. Battlefield's is sp_zako.hps on the ISO; "
+            'vgmstream-cli decodes it to a wav.'
+        ),
+    )
+    parser.add_argument(
+        '--music-volume',
+        type=float,
+        default=0.45,
+        help="Level of --music; the game's own mix is about 0.45 (measured on Battlefield).",
+    )
     args = parser.parse_args()
 
     font = (
@@ -435,7 +567,15 @@ if __name__ == '__main__':
         return player_names(Path(h['file']), args.names, alias)
 
     cards = (CARD_SECONDS if args.title else 0) + (CARD_SECONDS if args.outro else 0)
-    picked = pick(json.loads(args.highlights.read_text()), args.minutes * 60 - cards, names_of)
+    candidates = json.loads(args.highlights.read_text())
+    if args.only:
+        candidates = [
+            h
+            for h in candidates
+            if player_names(Path(h['file']), args.names, {})[h['attacker']] == args.only
+        ]
+    share = {k: v for k, v in SHARE.items() if k in args.kinds}
+    picked = pick(candidates, args.minutes * 60 - cards, names_of, share)
     logger.info(
         f'Rendering {len(picked)} clips, {sum(map(clip_seconds, picked)) / 60:.1f} min: '
         + ', '.join(f'{k} {sum(h["kind"] == k for h in picked)}' for k in SHARE)
@@ -452,14 +592,18 @@ if __name__ == '__main__':
 
     def render(job: Any) -> bool:
         h, clip = job
-        ok = render_clip(h, clip, args.playback, args.iso, names_of(h), font)
+        ok = render_clip(
+            h, clip, args.playback, args.iso, names_of(h), font, music_off=args.music is not None
+        )
         logger.info(f'{clip.name}: {"done" if ok else "FAILED"} ({h["text"]})')
         return ok
 
     with ThreadPoolExecutor(args.n_workers) as pool:
         done = list(pool.map(render, zip(picked, clips)))
-    # several dolphins starting at once sometimes leave one without a display: try those again
-    done = [ok or render(job) for ok, job in zip(done, zip(picked, clips))]
+    # several dolphins starting at once sometimes leave one without a display, or a dump short:
+    # try those again, one at a time
+    for _ in range(DUMP_TRIES - 1):
+        done = [ok or render(job) for ok, job in zip(done, zip(picked, clips))]
 
     good = [c for c, ok in zip(clips, done) if ok]
     if args.title:
@@ -468,8 +612,11 @@ if __name__ == '__main__':
     if args.outro:
         render_card(args.outro, clip_dir / 'outro.mp4', font)
         good.append(clip_dir / 'outro.mp4')
-    join(good, args.out, 20, WIDTH)
+    join(good, args.out, 20, WIDTH, args.music, args.music_volume)
     if args.small:
-        join(good, args.out.with_name(args.out.stem + '-small.mp4'), 26, args.small)
+        small = args.out.with_name(args.out.stem + '-small.mp4')
+        join(good, small, 26, args.small, args.music, args.music_volume)
     (clip_dir / 'picked.json').write_text(json.dumps(picked, indent=1))
+    shown = [(h, c) for h, c, ok in zip(picked, clips, done) if ok]
+    (clip_dir / 'notes.md').write_text(notes(shown, names_of, CARD_SECONDS if args.title else 0))
     logger.info(f'Wrote {args.out} with {sum(done)} of {len(picked)} clips')
