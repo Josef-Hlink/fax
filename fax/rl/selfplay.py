@@ -257,17 +257,19 @@ def rewards_and_dones(
 
 
 def gae(rewards: torch.Tensor, values: torch.Tensor, dones: torch.Tensor, gamma: float, lam: float):
-    """Advantages and returns of one player's frames; the last frame bootstraps on itself."""
-    T = len(rewards)
+    """
+    Advantages and returns of players' frames, (..., T): several players at once, one step per
+    frame; each player's last frame bootstraps on itself.
+    """
+    nonterminal = 1.0 - dones.to(values.dtype)
     adv = torch.zeros_like(values)
-    last = 0.0
-    next_value = values[-1]
-    for t in reversed(range(T)):
-        nonterminal = 0.0 if dones[t] else 1.0
-        delta = rewards[t] + gamma * next_value * nonterminal - values[t]
-        last = delta + gamma * lam * nonterminal * last
-        adv[t] = last
-        next_value = values[t]
+    last = torch.zeros_like(values[..., 0])
+    next_value = values[..., -1]
+    for t in reversed(range(values.shape[-1])):
+        delta = rewards[..., t] + gamma * next_value * nonterminal[..., t] - values[..., t]
+        last = delta + gamma * lam * nonterminal[..., t] * last
+        adv[..., t] = last
+        next_value = values[..., t]
     return adv, adv + values
 
 
@@ -383,10 +385,11 @@ class Learner:
                     old_logp[row, first:end] = lp[b][sel].float()
         adv = torch.zeros_like(values)
         returns = torch.zeros_like(values)
-        for r in range(R):
-            n = n_context[r]
-            adv[r, n:], returns[r, n:] = gae(
-                rewards[r, n:], values[r, n:], dones[r, n:], rl.gamma, rl.lam
+        # the players with the same context, at once (with sliding, that's all of them)
+        for n in sorted(set(n_context)):
+            rows = [r for r in range(R) if n_context[r] == n]
+            adv[rows, n:], returns[rows, n:] = gae(
+                rewards[rows, n:], values[rows, n:], dones[rows, n:], rl.gamma, rl.lam
             )
         scored = torch.zeros(R, T, dtype=torch.bool, device=self.device)
         for r in range(R):
