@@ -363,19 +363,18 @@ class SimEnv:
         self.sim = sim
         n = sim.n
         assert len(seats) == n
-        # models that preprocess alike share the work (the learner and the agent it started from)
+        # models that preprocess alike share the work (the learner and the agent it started from):
+        # alike by the input preset's name and the stats' text, since == fails on both (the
+        # config holds functions made per call, and some stats are NaN)
         self.unique: List[Preprocessor] = []
+        keys: List[Tuple[str, str]] = []
         of_model = []
         for pre in preprocessors:
-            same = [
-                i
-                for i, u in enumerate(self.unique)
-                if u.stats == pre.stats and u.input_config == pre.input_config
-            ]
-            if not same:
+            key = (pre.cfg.model.inputs, repr(sorted(pre.stats.items())))
+            if key not in keys:
+                keys.append(key)
                 self.unique.append(pre)
-                same = [len(self.unique) - 1]
-            of_model.append(same[0])
+            of_model.append(keys.index(key))
         self.row_pre = torch.tensor([of_model[seats[r % n][r // n]] for r in range(2 * n)])
         self.fresh = torch.zeros(n, dtype=torch.bool)
 
