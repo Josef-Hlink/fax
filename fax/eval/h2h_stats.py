@@ -24,10 +24,10 @@ from loguru import logger
 from fax.eval.highlights import (
     STAGE_EDGE,
     _player_arrays,
+    combos,
     find_highlights,
     move_names,
     read_game,
-    strings,
 )
 
 SELF_DESTRUCT_FRAMES = 300  # a death with no hit this long before it is nobody's kill
@@ -99,7 +99,7 @@ def game_stats(job: tuple) -> Optional[Dict[str, Any]]:
             last_hit = int(hit_frames[hit_frames < death][-1])
             kill_moves.append(move_names(attacker, [last_hit])[0])
             kill_percents.append(round(float(victim['percent'][death - 1]), 1))
-        openings = strings(attacker, victim)
+        openings = [c.hits for c in combos(attacker, victim, edge)]
         damage = float(np.clip(np.diff(victim['percent']), 0, None).sum())
         pre = game.frames.ports[a].leader.pre
         buttons = np.asarray(pre.buttons_physical.to_numpy(), dtype=np.int64)
