@@ -13,7 +13,7 @@ import time
 import traceback
 from multiprocessing.synchronize import Event as EventType
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import attr
 from tqdm import trange
@@ -24,7 +24,8 @@ from tensordict import TensorDict
 
 from fax.config import CFG, create_parser, parse_args, setup_logger, with_model_cfg
 from fax.model import Model
-from fax.utils.cast import character, set_name
+from fax.utils.cast import Character, character, set_name
+from fax.utils.runs import character_of
 from fax.utils.constants import Player, get_opponent
 from fax.utils.emulator_helper import EmulatorManager, find_open_udp_ports, Matchup
 from fax.utils.schema import NP_TYPE_BY_COLUMN
@@ -409,18 +410,25 @@ def run_closed_loop_evaluation(
     )
     gpu_process.start()
 
+    # every agent plays the character it learned, as its run says; --character (a code, MT, or
+    # libmelee's name) plays for an agent whose run names none (XvA, older runs) and for the CPU
+    default = character(cfg.eval.character)
+    p1_character = agent_character(cfg.paths.weights / cfg.eval.p1_type) or default
+    p2_character = default
+    if p2_weights_path is not None:
+        p2_character = agent_character(cfg.paths.weights / cfg.eval.p2_type) or default
     # every agent wears the costume of its training matchup; the opponent gets another one
-    # when they clash (an agent against itself) and when it is the CPU
+    # when they clash (the same character: an agent against itself) and when it is the CPU
     p1_costume = COSTUME_BY_MATCHUP.get(agent_matchup(cfg.paths.weights / cfg.eval.p1_type), 0)
     if p2_weights_path is not None:
         p2_costume = COSTUME_BY_MATCHUP.get(agent_matchup(cfg.paths.weights / cfg.eval.p2_type), 0)
     else:
         p2_costume = COSTUME_BY_MATCHUP['FXvX']
-    if p2_costume == p1_costume:
+    if p2_costume == p1_costume and p1_character == p2_character:
         p2_costume = (p1_costume + 1) % len(COSTUME_BY_MATCHUP)
-    melee_name = character(cfg.eval.character).melee  # takes a code (MT) too
+    melee_name = p1_character.melee
     matchups = [
-        Matchup('BATTLEFIELD', melee_name, melee_name, p1_costume, p2_costume)
+        Matchup('BATTLEFIELD', melee_name, p2_character.melee, p1_costume, p2_costume)
         for _ in range(n_workers)
     ]
     # for example, ~/Data/fax/replays/eval/MARTH/FvX-ft_vs_cpu
@@ -486,6 +494,14 @@ def agent_matchup(weights_dir: Path) -> str:
     if info.exists():
         return set_name(json.loads(info.read_text())['matchup'])
     return set_name(matchup_from_run_type(weights_dir.name))
+
+
+def agent_character(weights_dir: Path) -> Optional[Character]:
+    """The character the agents in `weights_dir` play: their run's, or their set's learner."""
+    info = weights_dir / 'run.json'
+    code = json.loads(info.read_text()).get('character') if info.exists() else None
+    code = code or character_of(agent_matchup(weights_dir))
+    return character(code) if code else None
 
 
 def pick_weights(weights_dir: Path, run: str) -> tuple[Path, int]:

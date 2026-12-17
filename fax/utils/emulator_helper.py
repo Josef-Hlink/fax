@@ -198,7 +198,12 @@ class MatchupMenuHelper:
         elif gamestate.menu_state == melee.enums.Menu.CHARACTER_SELECT:
             # player 1 picks a character and costume first, so the costume player 2 starts on
             # (the first one that is free) is known
-            presses_1, presses_2 = costume_presses(self.costume_1, self.costume_2)
+            # (two characters each start on their own first costume)
+            presses_1, presses_2 = (
+                costume_presses(self.costume_1, self.costume_2)
+                if self.character_1 == self.character_2
+                else (self.costume_1, self.costume_2)
+            )
             if not self._cycle_costume(gamestate, self.controller_1, self.character_1, presses_1):
                 menu_helper.choose_character(
                     character=self.character_1,
