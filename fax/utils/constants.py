@@ -241,4 +241,6 @@ MATCHUP_TO_BUCKET: Final[Dict[str, str]] = {
     'FvA': 'fva',
     # every player who isn't a Fox, against anyone (XvX and XvF): a view, build_dataset.py --views
     'XvA': 'xva',
+    # every Marth, against anyone (part of XvA): a view, build_dataset.py --views mva
+    'MvA': 'mva',
 }

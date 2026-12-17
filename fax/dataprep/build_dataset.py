@@ -13,9 +13,10 @@ in which a Fox of those ranks plays, e.g. only Master Foxes.
 `--views` writes sets that copy nothing: a view lists its replays and which of their players to
 learn from, and training reads them straight from the pools (see pools.py). FvA is every Fox
 player, XvA every player who isn't a Fox, so the two hold each player of each game exactly once;
-nofox, onefox and twofox are the buckets' 32k splits as the index labelled them for `--labels-from`
-(their copies were built from those). Every replay of a view needs a train or val label, which
-`--label-rest` gives the replays the index has none for.
+MvA is every Marth player (a part of XvA); nofox, onefox and twofox are the buckets' 32k splits
+as the index labelled them for `--labels-from` (their copies were built from those). Every
+replay of a view needs a train or val label, which `--label-rest` gives the replays the index
+has none for.
 """
 
 import hashlib
@@ -24,7 +25,7 @@ import sys
 from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Callable, Dict, List, Sequence
 
 import numpy as np
 from loguru import logger
@@ -90,32 +91,36 @@ def build_dataset(
     db.close()
 
 
-FOX_CHARACTER = 2  # Slippi's character ID of Fox, as in the index
+FOX_CHARACTER = 2  # Slippi's character IDs, as in the index
+MARTH_CHARACTER = 9
 
 
-def learner_egos(replay: Dict[str, Any], fox: bool, ranks: Sequence[str] = ()) -> int:
+def learner_egos(
+    replay: Dict[str, Any], learns: Callable[[int], bool], ranks: Sequence[str] = ()
+) -> int:
     """
-    Which players of a replay to learn from: those who are (`fox`) or aren't a Fox, of one of
+    Which players of a replay to learn from: those whose character `learns` picks, of one of
     `ranks` (any, if none): 1 for player 1, 2 for player 2, 3 for both.
     """
     return sum(
         bit
         for bit, player in ((1, 'p1'), (2, 'p2'))
-        if (replay[f'{player}char'] == FOX_CHARACTER) == fox
-        and (not ranks or replay[f'{player}rank'] in ranks)
+        if learns(replay[f'{player}char']) and (not ranks or replay[f'{player}rank'] in ranks)
     )
 
 
 def fox_egos(replay: Dict[str, Any], ranks: Sequence[str]) -> int:
     """Which players of a replay are a Fox of one of `ranks`: 1 for player 1, 2 for player 2."""
-    return learner_egos(replay, True, ranks)
+    return learner_egos(replay, lambda char: char == FOX_CHARACTER, ranks)
 
 
-# per view: the buckets it draws from and whether it learns from the Fox players; the bucket
-# views reproduce the 32k splits and let the matchup pick the player, as the copies did
-VIEW_SETS: Dict[str, tuple[tuple[str, ...], bool | None]] = {
-    'fva': (('onefox', 'twofox'), True),
-    'xva': (('nofox', 'onefox'), False),
+# per view: the buckets it draws from, and the players it learns from by character with a name
+# for meta.json; the bucket views (None) reproduce the 32k splits and let the matchup pick the
+# player, as the copies did
+VIEW_SETS: Dict[str, tuple[tuple[str, ...], tuple[Callable[[int], bool], str] | None]] = {
+    'fva': (('onefox', 'twofox'), (lambda char: char == FOX_CHARACTER, 'Fox')),
+    'xva': (('nofox', 'onefox'), (lambda char: char != FOX_CHARACTER, 'not Fox')),
+    'mva': (('nofox', 'onefox'), (lambda char: char == MARTH_CHARACTER, 'Marth')),
     'nofox': (('nofox',), None),
     'onefox': (('onefox',), None),
     'twofox': (('twofox',), None),
@@ -175,19 +180,21 @@ def build_views(
         labels = dict(old.cursor.execute('SELECT file_name, split FROM replays').fetchall())
         old.close()
     for name in sets:
-        buckets, fox = VIEW_SETS[name]
+        buckets, learner = VIEW_SETS[name]
         splits: Dict[str, List[tuple[str, int, int]]] = {'train': [], 'val': []}
         unlabelled = 0
         for bucket in buckets:
             for r in db.replays_in_bucket(BUCKETS.index(bucket)):
                 if r['pool_part'] in (None, FAILED):
                     continue
-                egos = 0 if fox is None else learner_egos(r, fox, ranks)
-                split = r['split'] if labels is None or fox is not None else labels[r['file_name']]
-                if fox is not None and not egos:
+                egos = 0 if learner is None else learner_egos(r, learner[0], ranks)
+                split = (
+                    r['split'] if labels is None or learner is not None else labels[r['file_name']]
+                )
+                if learner is not None and not egos:
                     continue
                 if split is None:
-                    unlabelled += fox is not None
+                    unlabelled += learner is not None
                     continue
                 splits[split].append((r['pool_part'], r['pool_pos'], egos))
         assert not unlabelled, f'{name}: {unlabelled} replays have no split (see --label-rest)'
@@ -197,13 +204,13 @@ def build_views(
         meta = {
             'view': True,
             'buckets': list(buckets),
-            'learner': {True: 'Fox', False: 'not Fox', None: 'by matchup'}[fox],
+            'learner': 'by matchup' if learner is None else learner[1],
             'ranks': list(ranks) or 'all',
             **{f'n_{split}': len(rs) for split, rs in splits.items()},
             **{
                 f'n_{split}_sides': sum(bin(egos).count('1') for _, _, egos in rs)
                 for split, rs in splits.items()
-                if fox is not None
+                if learner is not None
             },
         }
         (mds_dir / name / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')

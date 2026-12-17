@@ -16,7 +16,7 @@ from fax.utils.constants import MATCHUP_TO_BUCKET, Player
 
 FOX = 2  # character ID for Fox
 # the sets whose egos.npy names the players to learn from
-LEARNER_SETS = ('FvA', 'XvA')
+LEARNER_SETS = ('FvA', 'XvA', 'MvA')
 
 
 def collate_tensordicts(batch: Sequence[TensorDict]) -> TensorDict:

@@ -120,7 +120,7 @@ if __name__ == '__main__':
     parser.add_argument(
         '--buckets',
         nargs='+',
-        choices=['nofox', 'onefox', 'twofox', 'fva', 'xva'],
+        choices=['nofox', 'onefox', 'twofox', 'fva', 'xva', 'mva'],
         default=['nofox', 'onefox', 'twofox'],
         help='Buckets (or sets) to calculate stats for.',
     )
