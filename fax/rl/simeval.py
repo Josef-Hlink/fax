@@ -63,6 +63,7 @@ def main() -> None:
     parser.add_argument('--lanes', type=int, default=256, help='Games played at once (even).')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--sim-data', default='data/msl')
+    parser.add_argument('--character', default='FOX', help='Whose dittos (msl.Character).')
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
     parser.add_argument(
@@ -97,9 +98,9 @@ def main() -> None:
     seats: List[Tuple[int, int]] = [(0, 1)] * (n // 2) + [(1, 0)] * (n // 2)
     quota = math.ceil(args.games / n)
     sim = (
-        SimShards(n, args.shards, seed=args.seed, data_dir=args.sim_data)
+        SimShards(n, args.shards, seed=args.seed, data_dir=args.sim_data, character=args.character)
         if args.shards > 1
-        else SimGames(n, seed=args.seed, data_dir=args.sim_data)
+        else SimGames(n, seed=args.seed, data_dir=args.sim_data, character=args.character)
     )
     env = SimEnv(sim, [m.preprocessor for m in models], seats)
 

@@ -67,6 +67,7 @@ class RLConfig:
     name: str
     start: str  # run name of the agent to start from
     anchors: List[str]  # run names of the frozen opponents; the start agent is always one
+    character: str = 'FOX'  # whose dittos: libmelee's and the simulator's name (FOX, MARTH)
     n_workers: int = 10
     n_self: int = 5
     rollout: int = 2048  # frames per player per iteration
@@ -1109,7 +1110,7 @@ def main() -> None:
                 cfg=cfg,
                 rank=w,
                 port=ports[w],
-                matchup=Matchup('BATTLEFIELD', 'FOX', 'FOX', 0, 1),
+                matchup=Matchup('BATTLEFIELD', rl.character, rl.character, 0, 1),
                 replay_dir=replay_dir,
                 preprocessors=(pres[a], pres[b]),
                 shared_input=shared_input,

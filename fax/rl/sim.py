@@ -1,8 +1,8 @@
 """
 Games in melee-sim-light (https://github.com/kyhavlov/melee-sim-light), a C simulator of Melee
-built from the decompilation: many Fox dittos on Battlefield in one batch, each frame turned into
-the fields eval reads from libmelee (`extract_eval_gamestate_as_tensordict`), so an agent sees what
-it would see in Dolphin and its preprocessor works unchanged.
+built from the decompilation: many dittos (Fox's by default) on Battlefield in one batch, each
+frame turned into the fields eval reads from libmelee (`extract_eval_gamestate_as_tensordict`), so
+an agent sees what it would see in Dolphin and its preprocessor works unchanged.
 
 Checked against Dolphin (vladfi1's exi-ai build, what eval plays on):
 - Fed the recorded inputs of our own agent-vs-agent replays, the simulator reproduces positions,
@@ -89,7 +89,8 @@ def processed_stick(v: np.ndarray) -> np.ndarray:
 
 class SimGames:
     """
-    `n` Fox dittos on Battlefield that start over when they end. Port 1 is player 0. Inputs for
+    `n` dittos of `character` (msl.Character's name) on Battlefield that start over when they
+    end. Port 1 is player 0. Inputs for
     the next frame go in with `act`, `step` plays it; `features` is the frame just played in
     libmelee's fields, with the inputs that made it.
     """
@@ -101,8 +102,10 @@ class SimGames:
         data_dir: Optional[str] = None,
         ring: int = 64,
         first_seeds: Optional[np.ndarray] = None,
+        character: str = 'FOX',
     ):
         self.n = n
+        self.character = getattr(msl.Character, character)
         self.env = msl.EnvBatch(batch_size=n, length=ring, data_dir=data_dir)
         self.rng = np.random.default_rng(seed)
         self._configure(np.arange(n), first_seeds)
@@ -118,7 +121,7 @@ class SimGames:
     def _configure(self, lanes: np.ndarray, seeds: Optional[np.ndarray] = None) -> None:
         if seeds is None:
             seeds = self.rng.integers(0, 2**31, len(lanes))
-        players = (msl.PlayerConfig(msl.Character.FOX), msl.PlayerConfig(msl.Character.FOX))
+        players = (msl.PlayerConfig(self.character), msl.PlayerConfig(self.character))
         configs = [
             msl.MatchConfig(
                 stage=msl.Stage.BATTLEFIELD,
@@ -265,9 +268,9 @@ class SimGames:
         self.env.close()
 
 
-def _shard(conn, n: int, seed: int, data_dir: Optional[str]) -> None:
+def _shard(conn, n: int, seed: int, data_dir: Optional[str], character: str) -> None:
     """A worker of SimShards: steps its own SimGames whenever it is sent the heads to play."""
-    sim = SimGames(n, seed=seed, data_dir=data_dir)
+    sim = SimGames(n, seed=seed, data_dir=data_dir, character=character)
     try:
         conn.send((sim.feature_arrays(), sim.info_array(), np.zeros(n, dtype=np.bool_)))
         while True:
@@ -288,7 +291,14 @@ class SimShards:
     SimGames to SimEnv. One process steps about 30,000 frames a second.
     """
 
-    def __init__(self, n: int, shards: int, seed: int = 0, data_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        n: int,
+        shards: int,
+        seed: int = 0,
+        data_dir: Optional[str] = None,
+        character: str = 'FOX',
+    ) -> None:
         import multiprocessing as mp
 
         self.n = n
@@ -299,7 +309,7 @@ class SimShards:
         for i, m in enumerate(sizes):
             parent, child = ctx.Pipe()
             proc = ctx.Process(
-                target=_shard, args=(child, m, seed * 1000 + i, data_dir), daemon=True
+                target=_shard, args=(child, m, seed * 1000 + i, data_dir, character), daemon=True
             )
             proc.start()
             self.conns.append(parent)

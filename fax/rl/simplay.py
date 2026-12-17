@@ -49,9 +49,11 @@ def main() -> None:
     stop_file = Path('jdh/stop-rl').resolve()
     stop_file.unlink(missing_ok=True)
     sim = (
-        SimShards(rl.n_workers, args.shards, seed=rl.seed, data_dir=args.sim_data)
+        SimShards(
+            rl.n_workers, args.shards, seed=rl.seed, data_dir=args.sim_data, character=rl.character
+        )
         if args.shards > 1
-        else SimGames(rl.n_workers, seed=rl.seed, data_dir=args.sim_data)
+        else SimGames(rl.n_workers, seed=rl.seed, data_dir=args.sim_data, character=rl.character)
     )
     try:
         play_and_learn(rl, cfg, seats, args.resume, stop_file, SimEnv(sim, pres, seats))
