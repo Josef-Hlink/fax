@@ -52,6 +52,7 @@ from fax.eval.run_eval import mock_framedata_as_tensordict, pad_gamestate, share
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.rl.stream import StreamingPolicy
+from fax.utils.cast import character
 from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
 from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
 
@@ -67,7 +68,7 @@ class RLConfig:
     name: str
     start: str  # run name of the agent to start from
     anchors: List[str]  # run names of the frozen opponents; the start agent is always one
-    character: str = 'FOX'  # whose dittos: libmelee's and the simulator's name (FOX, MARTH)
+    character: str = 'FX'  # whose dittos: a code from cast.py (FX, MT), or libmelee's name
     n_workers: int = 10
     n_self: int = 5
     rollout: int = 2048  # frames per player per iteration
@@ -1100,6 +1101,7 @@ def main() -> None:
 
     replay_root = cfg.paths.replays / 'rl' / rl.name
     ports = find_open_udp_ports(n)
+    melee_name = character(rl.character).melee
     workers = []
     for w, (a, b) in enumerate(seats):
         replay_dir = replay_root / f'{w:03d}'
@@ -1110,7 +1112,7 @@ def main() -> None:
                 cfg=cfg,
                 rank=w,
                 port=ports[w],
-                matchup=Matchup('BATTLEFIELD', rl.character, rl.character, 0, 1),
+                matchup=Matchup('BATTLEFIELD', melee_name, melee_name, 0, 1),
                 replay_dir=replay_dir,
                 preprocessors=(pres[a], pres[b]),
                 shared_input=shared_input,

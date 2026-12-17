@@ -120,9 +120,8 @@ if __name__ == '__main__':
     parser.add_argument(
         '--buckets',
         nargs='+',
-        choices=['nofox', 'onefox', 'twofox', 'fva', 'xva', 'mva'],
         default=['nofox', 'onefox', 'twofox'],
-        help='Buckets (or sets) to calculate stats for.',
+        help='Buckets (or sets, by folder: fxva, xva, mtva, …) to calculate stats for.',
     )
     parser.add_argument(
         '--max-replays',

@@ -17,7 +17,7 @@ form where such a window is one short read. A full or slim split is flat, a comp
   float32 values they stand for (see COMPACT_CODES); for a packed split its `layout`, `block`
   size, zstd `level` and number of `frames`;
 - `episodes.npy`: where each replay starts in the frames, plus the total frame count at the end;
-- `egos.npy` (FvA and XvA sets only): per replay, which players the agent learns from, 1 for
+- `egos.npy` (XvA and <code>vA sets only): per replay, which players the agent learns from, 1 for
   player 1, 2 for player 2, 3 for both.
 
 `open_split` opens a split of either layout for reading windows, `load_frames` memory-maps a flat
@@ -301,7 +301,7 @@ class CodeTables:
 
 
 def load_egos(split_dir: Path) -> np.ndarray:
-    """Per replay of an FvA or XvA split, the players to learn from (see the module docstring)."""
+    """Per replay of an XvA or <code>vA split, the players to learn from (see the module docstring)."""
     egos = np.load(split_dir / EGOS)
     assert len(egos) == len(np.load(split_dir / EPISODES)) - 1, f'{split_dir}: {EGOS} is off'
     return egos

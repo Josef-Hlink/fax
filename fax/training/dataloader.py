@@ -12,11 +12,11 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from fax.config import CFG, create_parser, parse_args
 from fax.dataprep.frames import load_egos, open_split, widen
 from fax.processing.preprocessor import Preprocessor, convert_ndarray_to_tensordict
-from fax.utils.constants import MATCHUP_TO_BUCKET, Player
+from fax.utils.cast import is_learner_set, set_dir, set_name
+from fax.utils.constants import Player
 
 FOX = 2  # character ID for Fox
 # the sets whose egos.npy names the players to learn from
-LEARNER_SETS = ('FvA', 'XvA', 'MvA')
 
 
 def collate_tensordicts(batch: Sequence[TensorDict]) -> TensorDict:
@@ -42,7 +42,7 @@ class FAXDataset(Dataset):
     def __init__(self, cfg: CFG, matchup: str, split: str):
         if split not in ('train', 'val'):
             raise ValueError(f"Invalid split '{split}'. Must be 'train' or 'val'.")
-        self.matchup = matchup
+        self.matchup = set_name(matchup)
         # validation always looks through player 1, so its loss stays comparable between runs
         self.both_perspectives = cfg.training.both_perspectives and split == 'train'
         self.frames, self.offsets = open_split(split_dir(cfg, matchup, split))
@@ -51,8 +51,8 @@ class FAXDataset(Dataset):
             raise ValueError(f'{split_dir(cfg, matchup, split)} is compact: no projectile columns')
         self.preprocessor = Preprocessor(cfg)
         self.window = self.preprocessor.trajectory_sampling_len
-        # FvA and XvA: which players of each replay the set learns from
-        self.egos = load_egos(split_dir(cfg, matchup, split)) if matchup in LEARNER_SETS else None
+        # XvA and <code>vA: which players of each replay the set learns from
+        self.egos = load_egos(split_dir(cfg, matchup, split)) if is_learner_set(matchup) else None
         # the replays this dataset draws from: all, or with n_replays a subset of the train split.
         # The subset is a prefix of one fixed permutation, whatever the run's seed, so a smaller
         # subset is part of every larger one
@@ -88,20 +88,20 @@ class FAXDataset(Dataset):
         )
 
         # determine ego player
-        if self.matchup == 'FvF' or self.matchup == 'XvX':
+        if self.matchup == 'FXvFX' or self.matchup == 'XvX':
             # arbitrary since matchup is symmetric; using both doubles the data of these two
-            # matchups, which is unfair when comparing them to FvX and XvF, hence opt-in
+            # matchups, which is unfair when comparing them to FXvX and XvFX, hence opt-in
             ego: Player = rng.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
-        elif self.matchup == 'FvX':
+        elif self.matchup == 'FXvX':
             ego: Player = 'p1' if sample_td['p1_character'][0] == FOX else 'p2'
-        elif self.matchup in LEARNER_SETS:
+        elif is_learner_set(self.matchup):
             # the player the set learns from; when both: either in training, player 1 in validation
             egos = int(self.egos[idx])  # type: ignore[index]
             if egos == 3:
                 ego = rng.choice(('p1', 'p2')) if self.both_perspectives else 'p1'
             else:
                 ego = 'p1' if egos == 1 else 'p2'
-        else:  # matchup == 'XvF'
+        else:  # matchup == 'XvFX'
             ego: Player = 'p1' if sample_td['p2_character'][0] == FOX else 'p2'
 
         # preprocess inputs and targets
@@ -153,7 +153,7 @@ VAL_SEED = 1234
 
 
 def split_dir(cfg: CFG, matchup: str, split: str) -> Path:
-    return (cfg.paths.mds / MATCHUP_TO_BUCKET[matchup]).expanduser() / split
+    return (cfg.paths.mds / set_dir(matchup)).expanduser() / split
 
 
 def get_dataloaders(

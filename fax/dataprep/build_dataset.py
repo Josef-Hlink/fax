@@ -7,13 +7,14 @@ a train and a val split of the requested sizes, copied out of the pools that slp
 made, into flat arrays of frames (see frames.py). No replay is parsed here, so making another
 dataset is cheap.
 
-Besides the buckets there is FvA (`--fva <ranks>`): the Fox's side of every FvF and FvX game
-in which a Fox of those ranks plays, e.g. only Master Foxes.
+Besides the buckets there is FXvA (`--fva <ranks>`): the Fox's side of every FXvFX and FXvX
+game in which a Fox of those ranks plays, e.g. only Master Foxes.
 
 `--views` writes sets that copy nothing: a view lists its replays and which of their players to
-learn from, and training reads them straight from the pools (see pools.py). FvA is every Fox
+learn from, and training reads them straight from the pools (see pools.py). FXvA is every Fox
 player, XvA every player who isn't a Fox, so the two hold each player of each game exactly once;
-MvA is every Marth player (a part of XvA); nofox, onefox and twofox are the buckets' 32k splits
+<code>vA is every player of one character (cast.py: MTvA every Marth, in folder mtva), a part of
+XvA for any but Fox; nofox, onefox and twofox are the buckets' 32k splits
 as the index labelled them for `--labels-from` (their copies were built from those). Every
 replay of a view needs a train or val label, which `--label-rest` gives the replays the index
 has none for.
@@ -37,6 +38,7 @@ from fax.dataprep.frames import BLOCK, EGOS, FramesWriter
 from fax.dataprep.index_slp import BUCKETS
 from fax.dataprep.pools import PoolReader, write_view
 from fax.dataprep.slp_to_mds import FAILED, POOL_DIR, pick_order
+from fax.utils.cast import BY_CODE, CAST, set_dir
 from fax.utils.schema import (
     COMPACT_CODES,
     COMPACT_TYPE_BY_COLUMN,
@@ -91,8 +93,7 @@ def build_dataset(
     db.close()
 
 
-FOX_CHARACTER = 2  # Slippi's character IDs, as in the index
-MARTH_CHARACTER = 9
+FOX_CHARACTER = BY_CODE['FX'].slippi  # Slippi's character IDs, as in the index
 
 
 def learner_egos(
@@ -117,10 +118,20 @@ def fox_egos(replay: Dict[str, Any], ranks: Sequence[str]) -> int:
 # per view: the buckets it draws from, and the players it learns from by character with a name
 # for meta.json; the bucket views (None) reproduce the 32k splits and let the matchup pick the
 # player, as the copies did
+def _plays(slippi: int) -> Callable[[int], bool]:
+    return lambda char: char == slippi
+
+
 VIEW_SETS: Dict[str, tuple[tuple[str, ...], tuple[Callable[[int], bool], str] | None]] = {
-    'fva': (('onefox', 'twofox'), (lambda char: char == FOX_CHARACTER, 'Fox')),
+    # every player of one character: a Fox plays in the games with one, anyone else in the others
+    **{
+        set_dir(f'{c.code}vA'): (
+            ('onefox', 'twofox') if c.code == 'FX' else ('nofox', 'onefox'),
+            (_plays(c.slippi), c.name),
+        )
+        for c in CAST
+    },
     'xva': (('nofox', 'onefox'), (lambda char: char != FOX_CHARACTER, 'not Fox')),
-    'mva': (('nofox', 'onefox'), (lambda char: char == MARTH_CHARACTER, 'Marth')),
     'nofox': (('nofox',), None),
     'onefox': (('onefox',), None),
     'twofox': (('twofox',), None),
@@ -228,11 +239,11 @@ def build_fva(
     compact: bool = False,
 ) -> None:
     """
-    Copy every FvF and FvX game with a Fox of one of `ranks` into `mds_dir/fva/<split>`, with
+    Copy every FXvFX and FXvX game with a Fox of one of `ranks` into `mds_dir/fxva/<split>`, with
     egos.npy naming those Foxes.
 
     Replays keep the split the index remembers, so no game of a twofox or onefox val split ends
-    up in FvA train. The val split is topped up to `n_val` from the replays without one; all the
+    up in FXvA train. The val split is topped up to `n_val` from the replays without one; all the
     others go to train.
     """
     db = DataBase(db_path)
@@ -253,7 +264,7 @@ def build_fva(
     db.set_split([r['file_name'] for r in train if r['split'] is None], 'train')
     db.close()
     splits = {'train': train, 'val': val}
-    appended = _write_splits(mds_dir, 'fva', splits, _columns(slim, compact), compact)
+    appended = _write_splits(mds_dir, 'fxva', splits, _columns(slim, compact), compact)
     meta = {
         'ranks': list(ranks),
         'seed': seed,
@@ -267,8 +278,8 @@ def build_fva(
         # values the game should not give, added to the code tables (see FramesWriter)
         'appended_codes': appended,
     }
-    (mds_dir / 'fva' / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
-    logger.info(f'FvA: {meta}')
+    (mds_dir / 'fxva' / 'meta.json').write_text(json.dumps(meta, indent=2) + '\n')
+    logger.info(f'FXvA: {meta}')
 
 
 def _columns(slim: bool, compact: bool = False) -> Dict[str, np.dtype]:
@@ -342,8 +353,8 @@ if __name__ == '__main__':
         '--fva',
         nargs='+',
         metavar='RANK',
-        help='Build the FvA set instead: every FvF and FvX game with a Fox of these ranks (e.g. '
-        'Master), all of it in train except --n-val-samples replays in val.',
+        help='Build the FXvA set instead: every FXvFX and FXvX game with a Fox of these ranks '
+        '(e.g. Master), all of it in train except --n-val-samples replays in val.',
     )
     parser.add_argument(
         '--slim',
@@ -402,7 +413,7 @@ if __name__ == '__main__':
             labels_from=args.labels_from,
         )
         sys.exit(0)
-    for bucket in ['fva'] if args.fva else args.buckets:
+    for bucket in ['fxva'] if args.fva else args.buckets:
         if (mds_dir / bucket).exists() and any((mds_dir / bucket).iterdir()):
             logger.error(f'{mds_dir / bucket} already has contents; please delete it first')
             sys.exit(1)

@@ -24,6 +24,7 @@ from tensordict import TensorDict
 
 from fax.config import CFG, create_parser, parse_args, setup_logger, with_model_cfg
 from fax.model import Model
+from fax.utils.cast import character, set_name
 from fax.utils.constants import Player, get_opponent
 from fax.utils.emulator_helper import EmulatorManager, find_open_udp_ports, Matchup
 from fax.utils.schema import NP_TYPE_BY_COLUMN
@@ -35,7 +36,7 @@ from fax.processing.preprocessor import Preprocessor
 # orange, lavender and green
 # (FvA, trained on FvF and FvX, wears FvF's)
 # (XvA, trained on XvX and XvF, wears XvX's)
-COSTUME_BY_MATCHUP = {'FvF': 0, 'FvX': 1, 'XvX': 2, 'XvF': 3, 'XvA': 2}
+COSTUME_BY_MATCHUP = {'FXvFX': 0, 'FXvX': 1, 'XvX': 2, 'XvFX': 3, 'XvA': 2}
 
 
 def cpu_worker(
@@ -414,19 +415,17 @@ def run_closed_loop_evaluation(
     if p2_weights_path is not None:
         p2_costume = COSTUME_BY_MATCHUP.get(agent_matchup(cfg.paths.weights / cfg.eval.p2_type), 0)
     else:
-        p2_costume = COSTUME_BY_MATCHUP['FvX']
+        p2_costume = COSTUME_BY_MATCHUP['FXvX']
     if p2_costume == p1_costume:
         p2_costume = (p1_costume + 1) % len(COSTUME_BY_MATCHUP)
+    melee_name = character(cfg.eval.character).melee  # takes a code (MT) too
     matchups = [
-        Matchup('BATTLEFIELD', cfg.eval.character, cfg.eval.character, p1_costume, p2_costume)
+        Matchup('BATTLEFIELD', melee_name, melee_name, p1_costume, p2_costume)
         for _ in range(n_workers)
     ]
     # for example, ~/Data/fax/replays/eval/MARTH/FvX-ft_vs_cpu
     base_replay_dir = (
-        cfg.paths.replays
-        / 'eval'
-        / cfg.eval.character
-        / f'{cfg.eval.p1_type}_vs_{cfg.eval.p2_type}'
+        cfg.paths.replays / 'eval' / melee_name / f'{cfg.eval.p1_type}_vs_{cfg.eval.p2_type}'
     )
     base_replay_dir.mkdir(exist_ok=True, parents=True)
     logger.debug(f'Replays will be saved to {base_replay_dir}')
@@ -485,8 +484,8 @@ def agent_matchup(weights_dir: Path) -> str:
     """
     info = weights_dir / 'run.json'
     if info.exists():
-        return json.loads(info.read_text())['matchup']
-    return matchup_from_run_type(weights_dir.name)
+        return set_name(json.loads(info.read_text())['matchup'])
+    return set_name(matchup_from_run_type(weights_dir.name))
 
 
 def pick_weights(weights_dir: Path, run: str) -> tuple[Path, int]:

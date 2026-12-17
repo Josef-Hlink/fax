@@ -10,6 +10,8 @@ from typing import Dict, List, Type, get_args, get_origin
 import attr
 from loguru import logger
 
+from fax.utils.cast import set_dir, set_name
+
 # project root; this is <proj>/fax/config.py
 _PROJ = Path(__file__).parent.parent.resolve()
 with open(_PROJ / 'defaults.toml', 'rb') as f:
@@ -75,9 +77,10 @@ class TrainingCFG:
             raise ValueError(f'val_every must be at least 1, got {self.val_every}')
         if self.precision not in ('bf16', 'tf32', 'fp32'):
             raise ValueError(f'precision must be bf16, tf32 or fp32, got {self.precision}')
-        allowed_matchups = ['FvF', 'FvX', 'XvF', 'XvX', 'FvA', 'XvA', 'MvA']
-        if self.matchup not in allowed_matchups:
-            raise ValueError(f'matchup must be one of {allowed_matchups}, got {self.matchup}')
+        # a set's current name, also for a run saved under an old one (FvA is FXvA)
+        if self.matchup is not None:
+            object.__setattr__(self, 'matchup', set_name(self.matchup))
+            set_dir(self.matchup)  # raises for a set that doesn't exist
 
 
 @attr.s(auto_attribs=True, frozen=True)

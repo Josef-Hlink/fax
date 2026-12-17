@@ -63,7 +63,7 @@ def main() -> None:
     parser.add_argument('--lanes', type=int, default=256, help='Games played at once (even).')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--sim-data', default='data/msl')
-    parser.add_argument('--character', default='FOX', help='Whose dittos (msl.Character).')
+    parser.add_argument('--character', default='FX', help='Whose dittos: a code from cast.py (MT).')
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
     parser.add_argument(

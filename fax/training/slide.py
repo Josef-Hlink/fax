@@ -71,9 +71,9 @@ def loader(cfg, mds: Path, split: str, args, n_samples: int, seed: int) -> DataL
     cfg = attr.evolve(
         cfg,
         paths=attr.evolve(cfg.paths, mds=mds),
-        training=attr.evolve(cfg.training, matchup='FvA', both_perspectives=True),
+        training=attr.evolve(cfg.training, matchup='FXvA', both_perspectives=True),
     )
-    data = StretchDataset(cfg, 'FvA', split, args.seq, args.warm, args.from_start)
+    data = StretchDataset(cfg, 'FXvA', split, args.seq, args.warm, args.from_start)
     return DataLoader(
         data,
         batch_size=args.batch,
@@ -104,7 +104,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument('agent', help='Run name of the agent to finetune.')
     p.add_argument('--name', required=True, help='Run name of the finetuned agent.')
-    p.add_argument('--mds', type=Path, required=True, help="Views holding the agent's FvA set.")
+    p.add_argument('--mds', type=Path, required=True, help="Views holding the agent's FXvA set.")
     p.add_argument('--seq', type=int, default=4096, help='Frames per stretch.')
     p.add_argument(
         '--warm', type=int, default=1024, help="Context-only frames at a stretch's start."
@@ -138,7 +138,7 @@ def main() -> None:
     amp = args.precision == 'bf16'
 
     stats = src.with_suffix('.stats.json')
-    view_stats = args.mds / 'fva' / 'train' / 'stats.json'
+    view_stats = args.mds / 'fxva' / 'train' / 'stats.json'
     assert view_stats.read_bytes() == stats.read_bytes(), f'{view_stats} differs from {stats}'
     model = Model(Preprocessor(cfg, stats), cfg)
     model.load_state_dict(torch.load(src, map_location='cpu'))
@@ -191,7 +191,7 @@ def main() -> None:
         run_path.mkdir(parents=True)
         info = {
             'name': args.name,
-            'matchup': 'FvA',
+            'matchup': 'FXvA',
             'finetuned_from': args.agent,
             'sliding': vars(args) | {'mds': str(args.mds)},
             'cfg': json.loads(json.dumps(cfg.to_dict(), default=str)),

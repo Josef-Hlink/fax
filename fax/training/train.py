@@ -31,7 +31,7 @@ from fax.config import CFG, cfg_from_dict, create_parser, model_cfg_path, parse_
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.training.dataloader import EpochSampler, get_dataloaders
-from fax.utils.constants import MATCHUP_TO_BUCKET
+from fax.utils.cast import set_dir
 from fax.utils.writer import DummyWriter, WandbWriter
 
 
@@ -41,13 +41,13 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
 
     # get dataloaders
     own_train_loader, own_val_loader = get_dataloaders(cfg, cfg.training.matchup)
-    if cfg.training.matchup == 'FvF':
+    if cfg.training.matchup == 'FXvFX':
         # no need to load (and validate on) the same data twice
         fvf_train_loader, fvf_val_loader = own_train_loader, own_val_loader
     else:
         # the FvF train split is only needed to finetune, so it may be absent otherwise
         fvf_train_loader, fvf_val_loader = get_dataloaders(
-            cfg, 'FvF', train=cfg.training.n_finetune_epochs > 0
+            cfg, 'FXvFX', train=cfg.training.n_finetune_epochs > 0
         )
 
     # initialize trainer (seeds the RNGs, so the model has to be built after it)
@@ -256,7 +256,7 @@ class Trainer(torch.nn.Module):
         """Save the model, together with its config and the stats its inputs are normalized with."""
         atomic_save(self.model.state_dict(), weights_path)
         model_cfg_path(weights_path).write_text(json.dumps(attr.asdict(self.cfg.model), indent=2))
-        bucket = MATCHUP_TO_BUCKET[self.cfg.training.matchup]
+        bucket = set_dir(self.cfg.training.matchup)
         shutil.copyfile(
             self.cfg.paths.mds / bucket / 'train' / 'stats.json',
             weights_path.with_suffix('.stats.json'),

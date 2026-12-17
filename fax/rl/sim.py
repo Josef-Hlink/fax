@@ -39,6 +39,7 @@ import torch
 from tensordict import TensorDict
 
 from fax.processing.preprocessor import Preprocessor
+from fax.utils.cast import character as cast_character
 from fax.utils.constants import (
     INCLUDED_BUTTONS,
     MELEE_ACTION_ID_TO_INDEX,
@@ -89,10 +90,10 @@ def processed_stick(v: np.ndarray) -> np.ndarray:
 
 class SimGames:
     """
-    `n` dittos of `character` (msl.Character's name) on Battlefield that start over when they
-    end. Port 1 is player 0. Inputs for
-    the next frame go in with `act`, `step` plays it; `features` is the frame just played in
-    libmelee's fields, with the inputs that made it.
+    `n` dittos of `character` (a code from cast.py, or msl.Character's name) on Battlefield
+    that start over when they end. Port 1 is player 0. Inputs for the next frame go in with
+    `act`, `step` plays it; `features` is the frame just played in libmelee's fields, with the
+    inputs that made it.
     """
 
     def __init__(
@@ -105,7 +106,7 @@ class SimGames:
         character: str = 'FOX',
     ):
         self.n = n
-        self.character = getattr(msl.Character, character)
+        self.character = getattr(msl.Character, cast_character(character).msl)
         self.env = msl.EnvBatch(batch_size=n, length=ring, data_dir=data_dir)
         self.rng = np.random.default_rng(seed)
         self._configure(np.arange(n), first_seeds)

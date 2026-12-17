@@ -8,7 +8,8 @@ from tensordict import TensorDict
 
 from fax.config import CFG
 from fax.dataprep.stats import FeatureStats, load_dataset_stats
-from fax.utils.constants import MATCHUP_TO_BUCKET, Player, get_opponent
+from fax.utils.cast import set_dir
+from fax.utils.constants import Player, get_opponent
 
 from .configs import (
     InputConfig,
@@ -41,7 +42,7 @@ class Preprocessor:
         points at a stats file to use instead (at eval: the one saved next to the weights).
         """
         self.cfg = cfg
-        dataset_path = cfg.paths.mds / MATCHUP_TO_BUCKET[cfg.training.matchup] / 'train'
+        dataset_path = cfg.paths.mds / set_dir(cfg.training.matchup) / 'train'
         self.stats = load_dataset_stats(stats_path or dataset_path)
         self.normalization_fn_by_feature_name: Dict[str, Transformation] = {}  # TODO: check used
         self.seq_len = cfg.model.seq_len
