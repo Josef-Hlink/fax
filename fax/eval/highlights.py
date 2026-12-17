@@ -27,6 +27,8 @@ import numpy as np
 from loguru import logger
 from peppi_py import read_slippi
 
+from fax.utils.cast import BY_CODE
+
 COMBO_RESET_FRAMES = 45
 PRE_ROLL_FRAMES = 90  # how much of a clip comes before the first hit
 CONTROL_TAIL_FRAMES = 40  # how much comes after the victim is back in control: less than 45
@@ -56,10 +58,10 @@ MOVE_NAMES = {
     15: 'bair',
     16: 'up air',
     17: 'dair',
-    18: 'laser',
+    18: 'neutral B',
     19: 'side B',
     20: 'up B',
-    21: 'shine',
+    21: 'down B',
     50: 'getup attack',
     51: 'getup attack',
     52: 'pummel',
@@ -91,6 +93,7 @@ class Highlight:
     moves: List[str] = attr.Factory(list)
     text: str = ''
     costumes: List[int] = attr.Factory(list)  # of port 0 and 1, to caption each in its colour
+    characters: List[int] = attr.Factory(list)  # of port 0 and 1, by internal ID
 
 
 @attr.s(auto_attribs=True)
@@ -100,6 +103,25 @@ class Combo:
     end: int = 0  # the first frame of the victim's last stretch in control, or the stock lost
     kill: bool = False
     fell: bool = False  # the attacker lost a stock, and the victim did not
+
+
+# the specials by name, per character (internal ID, as replays have it frame by frame)
+SPECIAL_NAMES = {
+    BY_CODE['FX'].internal: {18: 'laser', 21: 'shine'},
+    BY_CODE['FL'].internal: {18: 'laser', 21: 'shine'},
+    BY_CODE['CF'].internal: {
+        18: 'falcon punch',
+        19: 'raptor boost',
+        20: 'falcon dive',
+        21: 'falcon kick',
+    },
+    BY_CODE['MT'].internal: {
+        18: 'shield breaker',
+        19: 'dancing blade',
+        20: 'dolphin slash',
+        21: 'counter',
+    },
+}
 
 
 def _player_arrays(port: Any) -> Dict[str, np.ndarray]:
@@ -112,6 +134,7 @@ def _player_arrays(port: Any) -> Dict[str, np.ndarray]:
         'x': np.asarray(post.position.x.to_numpy(), dtype=np.float32),
         'y': np.asarray(post.position.y.to_numpy(), dtype=np.float32),
         'last_attack': np.asarray(post.last_attack_landed.to_numpy(), dtype=np.int32),
+        'character': np.asarray(post.character.to_numpy(), dtype=np.int32),
     }
 
 
@@ -217,13 +240,14 @@ def move_names(attacker: Dict[str, np.ndarray], hits: List[int]) -> List[str]:
     """
     moves: List[str] = []
     state, age = attacker['state'], attacker['age']
+    names = MOVE_NAMES | SPECIAL_NAMES.get(int(attacker['character'][0]), {})
     for i, f in enumerate(hits):
         if i > 0:
             previous = hits[i - 1]
             same = bool(np.all(state[previous : f + 1] == state[f])) and age[f] >= age[previous]
             if same:
                 continue
-        moves.append(MOVE_NAMES.get(int(attacker['last_attack'][f]), 'hit'))
+        moves.append(names.get(int(attacker['last_attack'][f]), 'hit'))
     return moves
 
 
@@ -247,6 +271,7 @@ def find_highlights(file: Path) -> List[Highlight]:
     file = file.absolute()  # dolphin waits forever for a file it cannot find
     players = [_player_arrays(port) for port in game.frames.ports]
     costumes = [int(p.costume) for p in game.start.players]
+    characters = [int(p['character'][0]) for p in players]
     n_frames = len(players[0]['percent'])
     last = n_frames - 1
     edge = STAGE_EDGE.get(int(game.start.stage), 68.4)
@@ -325,6 +350,7 @@ def find_highlights(file: Path) -> List[Highlight]:
                     text=f'{n_hits} hit{"s" * (n_hits != 1)}, {damage:.0f}%{ending}: '
                     + ', '.join(moves[-6:]),
                     costumes=costumes,
+                    characters=characters,
                 )
             )
 
@@ -349,6 +375,7 @@ def find_highlights(file: Path) -> List[Highlight]:
                         end_percent=round(percent, 1),
                         text=f'dies untouched at {percent:.0f}%',
                         costumes=costumes,
+                        characters=characters,
                     )
                 )
     return highlights

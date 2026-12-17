@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from fax.utils.cast import BY_CODE
+
 FIRST_FRAME = -123  # game frame number of a replay's first frame
 MAX_CLIP_FRAMES = 20 * 60  # a longer highlight is left out, rather than cut
 MIN_CLIP_FRAMES = int(4.5 * 60)  # shorter is over before one sees what happens
@@ -58,8 +60,25 @@ TITLES = {
     'quick kill': 'QUICK KILL',
     'self-destruct': 'OOPS',
 }
-# Fox's costumes: default (white jacket), orange, lavender, green
-COSTUME_COLOURS = ['white', '0xFF9A3C', '0xB49BFF', '0x6FD46F']
+# caption colours by costume, per character (internal ID), for dittos; Fox's: default (white
+# jacket), orange, lavender, green
+FOX_COLOURS = ['white', '0xFF9A3C', '0xB49BFF', '0x6FD46F']
+COSTUME_COLOURS = {
+    BY_CODE['FX'].internal: FOX_COLOURS,
+    # default (blue), red, blue, green
+    BY_CODE['FL'].internal: ['0x7FB2FF', '0xFF6B6B', '0x5A7DFF', '0x6FD46F'],
+    # default (blue suit, red helmet), black, red, white, green, blue
+    BY_CODE['CF'].internal: ['0x7FB2FF', 'gray', '0xFF6B6B', 'white', '0x6FD46F', '0x7FD8FF'],
+    # default (blue), red, green, black, white
+    BY_CODE['MT'].internal: ['0x7FB2FF', '0xFF6B6B', '0x6FD46F', 'gray', 'white'],
+}
+# and one per character, for two different ones
+CHARACTER_COLOURS = {
+    BY_CODE['FX'].internal: 'white',
+    BY_CODE['FL'].internal: '0x7FB2FF',
+    BY_CODE['CF'].internal: '0xFF6B6B',
+    BY_CODE['MT'].internal: '0xB49BFF',
+}
 # an agent that won more clips than the other gets this much less credit for its next ones,
 # per clip ahead: the montage should show both
 LEAD_PENALTY = 0.85
@@ -198,7 +217,12 @@ def panel_filters(highlight: Dict[str, Any], names: List[str], tmp: Path, font: 
     """What the panel next to the picture says: the kind, who did it to whom, and the moves."""
     attacker = highlight['attacker']
     costumes = highlight.get('costumes') or [0, 1]
-    colours = [COSTUME_COLOURS[c % len(COSTUME_COLOURS)] for c in costumes]
+    characters = highlight.get('characters') or [BY_CODE['FX'].internal] * 2
+    if characters[0] != characters[1]:
+        colours = [CHARACTER_COLOURS.get(c, 'white') for c in characters]
+    else:
+        table = COSTUME_COLOURS.get(characters[0], FOX_COLOURS)
+        colours = [table[c % len(table)] for c in costumes]
     x = PICTURE_WIDTH + 28
     kind = highlight['kind']
     filters = [
