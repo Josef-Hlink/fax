@@ -22,6 +22,10 @@ by melee_sim.FAX_RAW_MISC and FAX_TRIGGER (the trigger in place of ground_id, in
 One field can still differ from libmelee's:
 - action_frame: the simulator floors the frame counter, libmelee truncates it; they differ only
   for negative fractions. (libmelee's +1 for actions Melee counts from 0 is done here too.)
+
+That build is a local clone, so it is not in pyproject.toml: a path source there would break
+`uv sync --locked` on every machine without it. Install it into the venv by hand,
+`uv pip install -e <clone>`, and sync with `uv sync --extra peppi --inexact` so syncing keeps it.
 """
 
 import csv
