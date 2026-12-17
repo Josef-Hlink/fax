@@ -39,6 +39,7 @@ from fax.training.dataloader import (
     collate_tensordicts,
 )
 from fax.training.train import atomic_save, check_run_name
+from fax.utils.runs import PROJECT, line_of, summary_fields
 
 HEADS = ('main_stick', 'c_stick', 'buttons', 'shoulder')
 
@@ -193,13 +194,22 @@ def main() -> None:
             'name': args.name,
             'matchup': 'FXvA',
             'finetuned_from': args.agent,
+            # in the line of the agent it finetunes
+            'group': line_of(base.paths.weights, args.agent),
+            'character': 'FX',
             'sliding': vars(args) | {'mds': str(args.mds)},
             'cfg': json.loads(json.dumps(cfg.to_dict(), default=str)),
         }
         if not args.no_wandb:
             import wandb
 
-            writer = wandb.init(project='fax26', name=args.name, config=info)
+            writer = wandb.init(
+                project=PROJECT,
+                name=args.name,
+                config=info | summary_fields('FXvA', info['group'], start=args.agent),
+                job_type='slide',
+                group=info['group'],
+            )
             info['wandb_project'], info['wandb_id'] = writer.project, writer.id
         (run_path / 'run.json').write_text(json.dumps(info, indent=2, default=str))
         logger.add(cfg.paths.logs / f'{args.name}.log')

@@ -55,6 +55,7 @@ from fax.rl.stream import StreamingPolicy
 from fax.utils.cast import character
 from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
 from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
+from fax.utils.runs import PROJECT, line_of, run_info, summary_fields
 
 HEADS = ('c_stick', 'main_stick', 'buttons', 'shoulder')  # in the order they are decoded
 STOCK_REWARD = 1.0
@@ -84,7 +85,7 @@ class RLConfig:
     save_every: int = 10
     max_iters: int = 1_000_000
     wandb: bool = False
-    wandb_project: str = 'fax26-rl'  # its charts differ from the imitation runs' in fax26
+    wandb_project: str = PROJECT  # for a new run: a resumed one stays where it started
     seed: int = 0
     kv_cache: bool = False  # play a frame at a time with a key-value cache (fax/rl/stream.py)
     # play with the cache and learn on whole rollouts over the same sliding window
@@ -345,10 +346,25 @@ class Learner:
         self.iteration = 0
         self.run_dir = cfg.paths.weights / rl.name
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        # what run_eval reads of a run: its matchup, the start agent's
+        # what run_eval reads of a run: its matchup, the start agent's; and what a resumed run
+        # keeps of its first start: its wandb project and its line
         start_info = json.loads((self.start_weights.parent / 'run.json').read_text())
-        info = {'name': rl.name, 'matchup': start_info['matchup'], 'rl': attr.asdict(rl)}
-        (self.run_dir / 'run.json').write_text(json.dumps(info, indent=1))
+        old_path = self.run_dir / 'run.json'
+        old = json.loads(old_path.read_text()) if old_path.exists() else {}
+        self.wandb_project = (
+            old.get('wandb_project') or old.get('rl', {}).get('wandb_project') or rl.wandb_project
+        )
+        self.group = old.get('group') or line_of(cfg.paths.weights, rl.start)
+        self.character = character(rl.character).code
+        info = {
+            'name': rl.name,
+            'matchup': start_info['matchup'],
+            'group': self.group,
+            'character': self.character,
+            'wandb_project': self.wandb_project,
+            'rl': attr.asdict(rl),
+        }
+        old_path.write_text(json.dumps(info, indent=1))
 
     def autocast(self):
         return torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.rl.precision == 'bf16')
@@ -646,10 +662,15 @@ def play_and_learn(
     if rl.wandb:
         import wandb
 
+        start_matchup = run_info(cfg.paths.weights, rl.start).get('matchup')
         writer = wandb.init(
-            project=rl.wandb_project,
+            project=learner.wandb_project,
             name=rl.name,
-            config=attr.asdict(rl),
+            config=attr.asdict(rl)
+            | summary_fields(start_matchup, learner.group, start=rl.start)
+            | {'character': learner.character},
+            job_type='rl',
+            group=learner.group,
             resume='allow',
             id=rl.name,
         )

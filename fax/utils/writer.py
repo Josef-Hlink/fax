@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
 
-import os
 from typing import Dict, Optional
 
 import wandb
 from fax.config import CFG
-
-# every run goes to one project, whatever the directory it starts from (WANDB_PROJECT overrides it)
-PROJECT = os.environ.get('WANDB_PROJECT', 'fax26')
+from fax.utils.runs import PROJECT, summary_fields
 
 
 class WandbWriter:
@@ -16,16 +13,20 @@ class WandbWriter:
     ### Args:
     `Config` cfg: full configuration of the experiment.
     `str` run_id: id of an earlier run to continue (on resuming from a checkpoint).
+    `str` project: the project of that run; a new run goes to PROJECT.
+    An imitation run starts a line of agents: it is its own group (see runs.py).
     """
 
-    def __init__(self, cfg: CFG, run_name: str, run_id: Optional[str] = None) -> None:
+    def __init__(
+        self, cfg: CFG, run_name: str, run_id: Optional[str] = None, project: Optional[str] = None
+    ) -> None:
+        config = cfg.to_dict() | summary_fields(cfg.training.matchup, run_name)
+        common = dict(name=run_name, config=config, job_type='imitation', group=run_name)
         if run_id is None:
-            self.run = wandb.init(project=PROJECT, name=run_name, config=cfg.to_dict())
+            self.run = wandb.init(project=PROJECT, **common)
             self.first_step = 0
         else:
-            self.run = wandb.init(
-                project=PROJECT, id=run_id, resume='must', name=run_name, config=cfg.to_dict()
-            )
+            self.run = wandb.init(project=project or PROJECT, id=run_id, resume='must', **common)
             # the run already holds the steps below this one, logged before it stopped
             self.first_step = self.run.step
         return
@@ -61,8 +62,10 @@ class WandbWriter:
 class DummyWriter:
     """Dummy writer that does nothing."""
 
-    def __init__(self, cfg: CFG, run_name: str, run_id: Optional[str] = None) -> None:
-        _ = cfg, run_name, run_id
+    def __init__(
+        self, cfg: CFG, run_name: str, run_id: Optional[str] = None, project: Optional[str] = None
+    ) -> None:
+        _ = cfg, run_name, run_id, project
         return
 
     @property

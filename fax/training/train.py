@@ -32,6 +32,7 @@ from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.training.dataloader import EpochSampler, get_dataloaders
 from fax.utils.cast import learns_fox, set_dir
+from fax.utils.runs import OLD_IMITATION_PROJECT, character_of
 from fax.utils.writer import DummyWriter, WandbWriter
 
 
@@ -166,9 +167,11 @@ class Trainer(torch.nn.Module):
 
         logger.info(f'Run name: {self.run_name}')
         run_id = None if ckpt is None else ckpt['wandb_id']
+        # a resumed run stays in its project; checkpoints from before PROJECT lack it
+        project = None if ckpt is None else ckpt.get('wandb_project', OLD_IMITATION_PROJECT)
         self.writer: WandbWriter | DummyWriter = DummyWriter(cfg, self.run_name)
         if cfg.base.wandb:
-            self.writer = WandbWriter(cfg, self.run_name, run_id)
+            self.writer = WandbWriter(cfg, self.run_name, run_id, project)
         write_run_info(self.run_path, cfg, self.run_name, self.writer)
         # seed everything (only after picking the run name, which should stay unique per run);
         # this covers weight init and, through the main torch RNG, the dataloader workers
@@ -223,6 +226,7 @@ class Trainer(torch.nn.Module):
             'version': CKPT_VERSION,
             'run_name': self.run_name,
             'wandb_id': self.writer.run_id,
+            'wandb_project': self.writer.project,
             'cfg': json.loads(json.dumps(self.cfg.to_dict(), default=str)),
             'phase': phase,
             'epoch': epoch,
@@ -295,7 +299,14 @@ class Trainer(torch.nn.Module):
             self.scheduler.step()
 
             total_loss += loss.item()
-            logs = {'train/loss': loss.item(), 'train/lr': lr}
+            step = first_step + i + 1  # steps taken, this one included
+            logs = {
+                'train/loss': loss.item(),
+                'train/lr': lr,
+                # to line up runs whose epochs differ in size; finetuning counts on
+                'train/epoch': step / len(train_loader),
+                'train/samples': step * self.cfg.training.batch_size,
+            }
             self.writer.log(logs, first_step + i, commit=True)
 
         return total_loss / len(train_loader)
@@ -415,6 +426,8 @@ def write_run_info(run_path: Path, cfg: CFG, name: str, writer: WandbWriter | Du
         'matchup': cfg.training.matchup,
         'wandb_project': writer.project,
         'wandb_id': writer.run_id,
+        'group': name,  # an imitation run starts a line of agents
+        'character': character_of(cfg.training.matchup),
         'cfg': cfg.to_dict(),
     }
     (run_path / 'run.json').write_text(json.dumps(info, indent=2, default=str))
