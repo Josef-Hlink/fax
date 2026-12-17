@@ -28,6 +28,8 @@ from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.rl.sim import SimEnv, SimGames, SimShards
 from fax.rl.stream import StreamingPolicy
+from fax.utils.cast import character
+from fax.utils.runs import log_eval
 
 
 def weights_path(cfg: CFG, agent: str) -> Path:
@@ -66,6 +68,9 @@ def main() -> None:
     parser.add_argument('--character', default='FX', help='Whose dittos: a code from cast.py (MT).')
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
+    parser.add_argument(
+        '--wandb', action='store_true', help="Log the result as an eval run in a's line."
+    )
     parser.add_argument(
         '--kv-cache',
         nargs='?',
@@ -218,6 +223,17 @@ def main() -> None:
     print(json.dumps(summary, indent=1))
     if args.out:
         args.out.write_text(json.dumps({'summary': summary, 'games': games}, indent=1))
+    if args.wandb:
+        log_eval(
+            cfg.paths.weights,
+            'sim',
+            args.a,
+            args.b,
+            summary,
+            character=character(args.character).code,
+            kv_cache=args.kv_cache,
+            seed=args.seed,
+        )
 
 
 if __name__ == '__main__':

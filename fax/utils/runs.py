@@ -50,3 +50,32 @@ def summary_fields(matchup: Optional[str], group: str, **more: Any) -> Dict[str,
     """Fields every run puts at the top of its wandb config, to filter and group runs by."""
     matchup = set_name(matchup) if matchup else None
     return {'character': character_of(matchup), 'matchup': matchup, 'group': group, **more}
+
+
+def log_eval(weights: Path, where: str, a: str, b: str, summary: Dict[str, Any], **config: Any):
+    """
+    A head-to-head of `a` against `b` (run or run/checkpoint names, as simeval takes them) as an
+    eval run in a's line: who played and where (sim or dolphin) in its config, the outcome in its
+    summary, so wandb shows each agent's results next to the runs that made it.
+    """
+    import wandb
+
+    group = line_of(weights, a.partition('/')[0])
+    run = wandb.init(
+        project=PROJECT,
+        job_type='eval',
+        group=group,
+        name=f'{a} v {b} ({where})',
+        config={'a': a, 'b': b, 'where': where, 'group': group, **config},
+    )
+    out: Dict[str, Any] = {
+        'games': summary['games'],
+        'minutes_median': summary.get('minutes', {}).get('median'),
+    }
+    for role, name in (('a', a), ('b', b)):
+        agent = summary['agents'][name]
+        for key in ('wins', 'win_rate', 'damage_per_min'):
+            out[f'{role}/{key}'] = agent.get(key)
+        out[f'{role}/ci_low'], out[f'{role}/ci_high'] = agent['ci']
+    run.summary.update(out)
+    run.finish()

@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from loguru import logger
 
+from fax.config import get_cfg_defaults
 from fax.eval.highlights import (
     STAGE_EDGE,
     _player_arrays,
@@ -29,6 +30,7 @@ from fax.eval.highlights import (
     move_names,
     read_game,
 )
+from fax.utils.runs import log_eval
 
 SELF_DESTRUCT_FRAMES = 300  # a death with no hit this long before it is nobody's kill
 
@@ -218,6 +220,14 @@ if __name__ == '__main__':
         '--names', nargs=2, default=None, help='Names of player 1 and 2 where no directory says.'
     )
     parser.add_argument('--n-workers', type=int, default=8, help='Replays to read at once.')
+    parser.add_argument(
+        '--wandb',
+        nargs=2,
+        metavar=('A', 'B'),
+        help='Log the result as an eval run in the line of A, A and B being the names of the two '
+        'agents here (after --alias) and run or run/checkpoint names, as in rl-marth-100/'
+        'rl-marth-100-i0100: alias the directory names to them.',
+    )
     args = parser.parse_args()
     alias = dict(a.split('=', 1) for a in args.alias)
 
@@ -233,3 +243,5 @@ if __name__ == '__main__':
     for name, a in summary['agents'].items():
         logger.info(f'{name}: {a["wins"]}/{a["games"]} ({a["win_rate"]:.1%}, 95% {a["ci"]})')
     args.out.write_text(json.dumps({'summary': summary, 'games': games}, indent=1))
+    if args.wandb:
+        log_eval(get_cfg_defaults().paths.weights, 'dolphin', *args.wandb, summary)
