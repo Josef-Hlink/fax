@@ -31,7 +31,7 @@ from fax.config import CFG, cfg_from_dict, create_parser, model_cfg_path, parse_
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
 from fax.training.dataloader import EpochSampler, get_dataloaders
-from fax.utils.cast import set_dir
+from fax.utils.cast import learns_fox, set_dir
 from fax.utils.writer import DummyWriter, WandbWriter
 
 
@@ -44,11 +44,15 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
     if cfg.training.matchup == 'FXvFX':
         # no need to load (and validate on) the same data twice
         fvf_train_loader, fvf_val_loader = own_train_loader, own_val_loader
-    else:
-        # the FvF train split is only needed to finetune, so it may be absent otherwise
+    elif learns_fox(cfg.training.matchup) or cfg.training.n_finetune_epochs > 0:
+        # the Fox dittos, to finetune on and to see how a Fox learner plays them; their train
+        # split is only needed to finetune, so it may be absent otherwise
         fvf_train_loader, fvf_val_loader = get_dataloaders(
             cfg, 'FXvFX', train=cfg.training.n_finetune_epochs > 0
         )
+    else:
+        # a learner of another character has nothing to learn from how Foxes play each other
+        fvf_train_loader, fvf_val_loader = None, None
 
     # initialize trainer (seeds the RNGs, so the model has to be built after it)
     trainer = Trainer(cfg, ckpt)
@@ -81,18 +85,16 @@ def train(cfg: CFG, ckpt: dict[str, Any] | None = None) -> None:
                 trainer.save_checkpoint('pretrain', epoch, best_val_loss, {})
                 continue
             own_val_loss = trainer.validate(own_val_loader)
-            if fvf_val_loader is own_val_loader:
-                fvf_val_loss = own_val_loss
-            else:
-                fvf_val_loss = trainer.validate(fvf_val_loader)
-
-            logger.info(
-                f'Epoch {epoch}: tl = {train_loss:.4f}, '
-                + f'own vl = {own_val_loss:.4f}, '
-                + f'FvF vl = {fvf_val_loss:.4f}'
-            )
+            logs = {'val/own_loss': own_val_loss}
+            line = f'Epoch {epoch}: tl = {train_loss:.4f}, own vl = {own_val_loss:.4f}'
+            if fvf_val_loader is not None:
+                if fvf_val_loader is own_val_loader:
+                    logs['val/fvf_loss'] = own_val_loss
+                else:
+                    logs['val/fvf_loss'] = trainer.validate(fvf_val_loader)
+                line += f', FvF vl = {logs["val/fvf_loss"]:.4f}'
+            logger.info(line)
             # logged with the first step of the next epoch, as wandb commits rows on train steps
-            logs = {'val/own_loss': own_val_loss, 'val/fvf_loss': fvf_val_loss}
             trainer.writer.log(logs, epoch * steps_per_epoch, commit=False)
 
             # save best model
