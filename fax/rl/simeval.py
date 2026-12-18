@@ -3,7 +3,8 @@
 
 """
 A head-to-head of two agents in melee-sim-light (fax/rl/sim.py), to compare with one in Dolphin
-(fax/eval/h2h_stats.py): Fox dittos on Battlefield, half the games with each agent in port 1,
+(fax/eval/h2h_stats.py): on Battlefield, each agent as its character (--character, --b-character;
+dittos of one by default), half the games with each agent in port 1,
 every game a lane of one batch that plays a fixed number of games, so short games are not
 over-counted. Prints and writes (--out) the win rates with 95% intervals, per port too, the
 stocks left by winners, damage per minute and game length.
@@ -65,7 +66,12 @@ def main() -> None:
     parser.add_argument('--lanes', type=int, default=256, help='Games played at once (even).')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--sim-data', default='data/msl')
-    parser.add_argument('--character', default='FX', help='Whose dittos: a code from cast.py (MT).')
+    parser.add_argument(
+        '--character', default='FX', help="a's character: a code from cast.py (MT)."
+    )
+    parser.add_argument(
+        '--b-character', default=None, help="b's character, if not a's: a code from cast.py."
+    )
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
     parser.add_argument(
@@ -102,10 +108,21 @@ def main() -> None:
     # lanes [0, n/2): a in port 1; the rest: b in port 1
     seats: List[Tuple[int, int]] = [(0, 1)] * (n // 2) + [(1, 0)] * (n // 2)
     quota = math.ceil(args.games / n)
+    chars = (character(args.character).code, character(args.b_character or args.character).code)
+    pairs = None if chars[0] == chars[1] else [(chars[s[0]], chars[s[1]]) for s in seats]
     sim = (
-        SimShards(n, args.shards, seed=args.seed, data_dir=args.sim_data, character=args.character)
+        SimShards(
+            n,
+            args.shards,
+            seed=args.seed,
+            data_dir=args.sim_data,
+            character=args.character,
+            pairs=pairs,
+        )
         if args.shards > 1
-        else SimGames(n, seed=args.seed, data_dir=args.sim_data, character=args.character)
+        else SimGames(
+            n, seed=args.seed, data_dir=args.sim_data, character=args.character, pairs=pairs
+        )
     )
     env = SimEnv(sim, [m.preprocessor for m in models], seats)
 
@@ -230,7 +247,8 @@ def main() -> None:
             args.a,
             args.b,
             summary,
-            character=character(args.character).code,
+            character=chars[0],
+            b_character=chars[1],
             kv_cache=args.kv_cache,
             seed=args.seed,
         )

@@ -91,9 +91,9 @@ def processed_stick(v: np.ndarray) -> np.ndarray:
 class SimGames:
     """
     `n` dittos of `character` (a code from cast.py, or msl.Character's name) on Battlefield
-    that start over when they end. Port 1 is player 0. Inputs for the next frame go in with
-    `act`, `step` plays it; `features` is the frame just played in libmelee's fields, with the
-    inputs that made it.
+    that start over when they end; or, given `pairs`, each lane's own characters in port 1
+    and 2. Port 1 is player 0. Inputs for the next frame go in with `act`, `step` plays it;
+    `features` is the frame just played in libmelee's fields, with the inputs that made it.
     """
 
     def __init__(
@@ -104,9 +104,14 @@ class SimGames:
         ring: int = 64,
         first_seeds: Optional[np.ndarray] = None,
         character: str = 'FOX',
+        pairs: Optional[Sequence[Tuple[str, str]]] = None,
     ):
         self.n = n
-        self.character = getattr(msl.Character, cast_character(character).msl)
+        pairs = pairs if pairs is not None else [(character, character)] * n
+        assert len(pairs) == n, 'one pair of characters per lane'
+        self.pairs = [
+            tuple(getattr(msl.Character, cast_character(c).msl) for c in pair) for pair in pairs
+        ]
         self.env = msl.EnvBatch(batch_size=n, length=ring, data_dir=data_dir)
         self.rng = np.random.default_rng(seed)
         self._configure(np.arange(n), first_seeds)
@@ -122,16 +127,15 @@ class SimGames:
     def _configure(self, lanes: np.ndarray, seeds: Optional[np.ndarray] = None) -> None:
         if seeds is None:
             seeds = self.rng.integers(0, 2**31, len(lanes))
-        players = (msl.PlayerConfig(self.character), msl.PlayerConfig(self.character))
         configs = [
             msl.MatchConfig(
                 stage=msl.Stage.BATTLEFIELD,
-                players=players,
+                players=tuple(msl.PlayerConfig(c) for c in self.pairs[lane]),
                 seed=int(s),
                 stocks=4,
                 max_frame=GAME_FRAMES,
             )
-            for s in seeds
+            for lane, s in zip(lanes, seeds)
         ]
         self.env.configure_matches(configs, env_ids=lanes)
 
@@ -269,9 +273,16 @@ class SimGames:
         self.env.close()
 
 
-def _shard(conn, n: int, seed: int, data_dir: Optional[str], character: str) -> None:
+def _shard(
+    conn,
+    n: int,
+    seed: int,
+    data_dir: Optional[str],
+    character: str,
+    pairs: Optional[Sequence[Tuple[str, str]]] = None,
+) -> None:
     """A worker of SimShards: steps its own SimGames whenever it is sent the heads to play."""
-    sim = SimGames(n, seed=seed, data_dir=data_dir, character=character)
+    sim = SimGames(n, seed=seed, data_dir=data_dir, character=character, pairs=pairs)
     try:
         conn.send((sim.feature_arrays(), sim.info_array(), np.zeros(n, dtype=np.bool_)))
         while True:
@@ -299,6 +310,7 @@ class SimShards:
         seed: int = 0,
         data_dir: Optional[str] = None,
         character: str = 'FOX',
+        pairs: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
         import multiprocessing as mp
 
@@ -310,7 +322,16 @@ class SimShards:
         for i, m in enumerate(sizes):
             parent, child = ctx.Pipe()
             proc = ctx.Process(
-                target=_shard, args=(child, m, seed * 1000 + i, data_dir, character), daemon=True
+                target=_shard,
+                args=(
+                    child,
+                    m,
+                    seed * 1000 + i,
+                    data_dir,
+                    character,
+                    None if pairs is None else list(pairs[self.bounds[i] : self.bounds[i + 1]]),
+                ),
+                daemon=True,
             )
             proc.start()
             self.conns.append(parent)
