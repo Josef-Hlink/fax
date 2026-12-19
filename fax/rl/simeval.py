@@ -211,7 +211,7 @@ def main() -> None:
 
     sim.close()
     names = [args.a, args.b]
-    summary: Dict = {'games': len(games), 'agents': {}}
+    summary: Dict = {'games': len(games), 'agents': {}, 'started': round(start)}
     minutes = np.array([g['frames'] for g in games]) / 3600
     summary['minutes'] = {
         'median': round(float(np.median(minutes)), 2),
