@@ -25,6 +25,10 @@ alternate. The agent is the player in the port named by the replays' directory
     python fax/eval/swag.py data/replays-ava/i10000 --agent i10000 --out data/logs/swag.json
     python fax/eval/swag.py data/replays-ava/i10000 --agent i10000 --loop /tmp/scratch/loop.mp4 \\
         --iso data/<the ISO> --top 10
+
+--reel makes a longer review reel instead: clips up to --max-seconds, numbered, each with the
+opponent's name and the game's sound (its music off), one or more --music tracks under all of
+them, in parts of at most --part-minutes, with a JSON list of what each number is.
 """
 
 import argparse
@@ -52,10 +56,13 @@ from fax.eval.highlights import (
 from fax.eval.montage import (
     DOLPHIN_INI,
     DUMP_EXTRA_FRAMES,
+    DUMP_SLACK_FRAMES,
+    DUMP_TRIES,
     FIRST_FRAME,
     FPS,
     GFX_INI,
     dumped_frames,
+    duration,
     wait_until_written,
     xvfb_command,
 )
@@ -95,6 +102,7 @@ class Moment:
     kill: bool
     moves: List[str]
     text: str = ''
+    source: str = ''  # the opponent, as the replays' directory names it
 
 
 def _code(internal: int) -> str:
@@ -126,7 +134,7 @@ def _move(attacker: Dict[str, np.ndarray], frame: int) -> str:
     return specials.get(a) or MOVE_NAMES.get(a, f'move {a}')
 
 
-def find_moments(file: Path, port: int) -> List[Moment]:
+def find_moments(file: Path, port: int, max_clip: int = MAX_CLIP) -> List[Moment]:
     """Every scored moment of the player in `port` in one replay."""
     game = read_game(file)
     if game is None:
@@ -162,7 +170,7 @@ def find_moments(file: Path, port: int) -> List[Moment]:
         finish = int(after[0]) if kill else last
         # the clip: up to MAX_CLIP frames back from the end; a longer string loses its first hits
         end = min(finish + TAIL, n - 1)
-        start = max(s[0] - LEAD_IN, end - MAX_CLIP, 0)
+        start = max(s[0] - LEAD_IN, end - max_clip, 0)
         s = [f for f in s if f >= start + LEAD_IN // 2]
         if not s:
             continue
@@ -227,6 +235,17 @@ def find_moments(file: Path, port: int) -> List[Moment]:
     return moments
 
 
+def source_of(file: Path, agent: str) -> str:
+    """The opponent, from the directory a replay is under (see port_of)."""
+    for part in reversed(file.parts):
+        if part.endswith(('-p1', '-p2')):
+            return part[:-3].removeprefix('v-')
+        if '-v-' in part:
+            p1, p2 = part.split('-v-', 1)
+            return p2 if p1 == agent else p1
+    return ''
+
+
 def port_of(file: Path, agent: str) -> Optional[int]:
     """
     The agent's port from the directory a replay is under: <p1>-v-<p2> with the agent's name,
@@ -245,7 +264,7 @@ def port_of(file: Path, agent: str) -> Optional[int]:
     return None
 
 
-def pick(moments: List[Moment], top: int) -> List[Moment]:
+def pick(moments: List[Moment], top: int, per_game: int = PER_GAME) -> List[Moment]:
     """
     The best, at most PER_GAME a game, each pick worth less for every one before it with the
     same finishing move (and less again with the same kind); kinds then alternate in order.
@@ -260,7 +279,7 @@ def pick(moments: List[Moment], top: int) -> List[Moment]:
         return m.score * SAME_END**same_end * SAME_KIND**same_kind
 
     while left and len(chosen) < top:
-        left = [m for m in left if per.get(m.file, 0) < PER_GAME]
+        left = [m for m in left if per.get(m.file, 0) < per_game]
         if not left:
             break
         best = max(left[:200], key=worth)
@@ -276,13 +295,34 @@ def pick(moments: List[Moment], top: int) -> List[Moment]:
     return out
 
 
-def render(m: Moment, out: Path, playback: Path, iso: Path, height: int) -> bool:
-    """One moment to a silent mp4, the game's 4:3 picture only."""
+def render(*args, **kwargs) -> bool:
+    """render_once, tried again when dolphin dumps too few frames (it sometimes does)."""
+    return any(render_once(*args, **kwargs) for _ in range(DUMP_TRIES))
+
+
+def render_once(
+    m: Moment,
+    out: Path,
+    playback: Path,
+    iso: Path,
+    height: int,
+    label: str = '',
+    font: str = '',
+) -> bool:
+    """
+    One moment to an mp4, the game's 4:3 picture only: silent, or with `label` (top left) and
+    the game's sound without its music.
+    """
     with tempfile.TemporaryDirectory(prefix='fax-swag-') as tmp_name:
         tmp = Path(tmp_name)
         (tmp / 'user' / 'Config').mkdir(parents=True)
         (tmp / 'user' / 'Config' / 'Dolphin.ini').write_text(DOLPHIN_INI)
         (tmp / 'user' / 'Config' / 'GFX.ini').write_text(GFX_INI)
+        if label:
+            (tmp / 'user' / 'GameSettings').mkdir()
+            (tmp / 'user' / 'GameSettings' / 'GALE01.ini').write_text(
+                '[Gecko_Enabled]\n$Optional: Game Music OFF\n'
+            )
         comm = {
             'mode': 'queue',
             'replay': '',
@@ -331,20 +371,41 @@ def render(m: Moment, out: Path, playback: Path, iso: Path, height: int) -> bool
             os.killpg(process.pid, signal.SIGTERM)
             process.wait()
         frames = m.end_frame - m.start_frame
-        if not video.exists() or dumped_frames(video) < frames:
-            logger.warning(f'too few frames dumped for {out.name}')
+        dumped = dumped_frames(video) if video.exists() else 0
+        if dumped < frames - DUMP_SLACK_FRAMES:
+            logger.warning(f'{dumped} of {frames} frames dumped for {out.name}')
             return False
+        frames = min(frames, dumped)
         width = height * 4 // 3
-        result = subprocess.run(
-            [
-                'ffmpeg', '-v', 'error', '-y', '-i', video.as_posix(),
-                '-vf', f'scale={width}:{height},setsar=1', '-frames:v', str(frames),
-                '-an', '-r', str(FPS), '-c:v', 'libx264', '-crf', '14', '-preset', 'fast',
-                '-pix_fmt', 'yuv420p', out.as_posix(),
-            ],
-            capture_output=True,
-            text=True,
-        )  # fmt: skip
+        vf = f'scale={width}:{height},setsar=1'
+        command = ['ffmpeg', '-v', 'error', '-y', '-i', video.as_posix()]
+        if label:
+            (tmp / 'label.txt').write_text(label)
+            size = height // 16
+            vf += (
+                f",drawtext=fontfile='{font}':textfile='{tmp / 'label.txt'}':expansion=none"
+                f':fontsize={size}:fontcolor=white:box=1:boxcolor=0x000000AA'
+                f':boxborderw={size // 3}:x={size // 2}:y={size // 2}'
+            )
+            audio = [
+                f
+                for f in (tmp / 'user' / 'Dump' / 'Audio').glob('*.wav')
+                if f.stat().st_size > 10_000
+            ]
+            seconds = f'{frames / FPS:.3f}'
+            if audio:
+                command += ['-i', audio[0].as_posix()]
+                command += ['-filter_complex', f'[0:v]{vf}[v];[1:a]apad,atrim=0:{seconds}[a]']
+            else:
+                command += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
+                command += ['-filter_complex', f'[0:v]{vf}[v];[1:a]atrim=0:{seconds}[a]']
+            command += ['-map', '[v]', '-map', '[a]', '-c:a', 'aac', '-ar', '48000', '-ac', '2']
+            command += ['-t', seconds]
+        else:
+            command += ['-vf', vf, '-an']
+        command += ['-frames:v', str(frames), '-r', str(FPS), '-c:v', 'libx264', '-crf', '14']
+        command += ['-preset', 'fast', '-pix_fmt', 'yuv420p', out.as_posix()]
+        result = subprocess.run(command, capture_output=True, text=True)
         if not out.exists():
             logger.warning(f'ffmpeg failed for {out.name}: {result.stderr[:400]}')
             return False
@@ -372,6 +433,40 @@ def loop(clips: List[Path], out: Path, crf: int) -> None:
     )  # fmt: skip
 
 
+def music_bed(tracks: List[Path], out: Path, volume: float) -> None:
+    """The tracks one after the other, twice, as one stereo file at `volume`."""
+    command = ['ffmpeg', '-v', 'error', '-y']
+    for t in tracks * 2:
+        command += ['-i', t.as_posix()]
+    n = len(tracks) * 2
+    ins = ''.join(f'[{i}:a]' for i in range(n))
+    graph = (
+        f'{ins}concat=n={n}:v=0:a=1,aresample=48000,aformat=channel_layouts=stereo,'
+        f'volume={volume}[m]'
+    )
+    command += ['-filter_complex', graph, '-map', '[m]', '-c:a', 'flac', out.as_posix()]
+    subprocess.run(command, check=True)
+
+
+def reel(clips: List[Path], out: Path, crf: int, bed: Optional[Path], offset: float) -> None:
+    """The clips back to back with their sound, and the music bed from `offset` under them."""
+    with tempfile.TemporaryDirectory(prefix='fax-swag-') as tmp:
+        listing = Path(tmp) / 'list.txt'
+        listing.write_text(''.join(f"file '{c.as_posix()}'\n" for c in clips))
+        command = ['ffmpeg', '-v', 'error', '-y', '-f', 'concat', '-safe', '0']
+        command += ['-i', listing.as_posix()]
+        if bed is not None:
+            command += ['-ss', f'{offset:.3f}', '-i', bed.as_posix()]
+            graph = '[0:a][1:a]amix=inputs=2:duration=first:normalize=0[a]'
+        else:
+            graph = '[0:a]anull[a]'
+        command += ['-filter_complex', graph, '-map', '0:v', '-map', '[a]']
+        command += ['-c:v', 'libx264', '-crf', str(crf), '-preset', 'medium', '-pix_fmt']
+        command += ['yuv420p', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart']
+        command.append(out.as_posix())
+        subprocess.run(command, check=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -395,7 +490,16 @@ def main() -> None:
     parser.add_argument('--height', type=int, default=480)
     parser.add_argument('--crf', type=int, default=27)
     parser.add_argument('--n-workers', type=int, default=4)
+    parser.add_argument('--max-seconds', type=float, default=MAX_CLIP / FPS)
+    parser.add_argument('--per-game', type=int, default=PER_GAME)
+    parser.add_argument('--reel', type=Path, help='Render a numbered review reel to this mp4.')
+    parser.add_argument('--minutes', type=float, default=10.0, help="The reel's length.")
+    parser.add_argument('--part-minutes', type=float, default=4.0)
+    parser.add_argument('--music', type=Path, nargs='*', default=[])
+    parser.add_argument('--music-volume', type=float, default=0.35)
+    parser.add_argument('--font', default=None)
     args = parser.parse_args()
+    max_clip = int(args.max_seconds * FPS)
 
     files = sorted({f for d in args.replays for f in d.rglob('*.slp')})
     jobs = []
@@ -406,9 +510,22 @@ def main() -> None:
     logger.info(f'{len(jobs)} of {len(files)} replays have the agent')
     moments: List[Moment] = []
     with ProcessPoolExecutor(args.n_workers) as pool:
-        for found in pool.map(find_moments, *zip(*jobs)):
+        files_, ports = zip(*jobs)
+        for f, found in zip(files_, pool.map(find_moments, files_, ports, [max_clip] * len(jobs))):
+            for m in found:
+                m.source = source_of(f, args.agent)
             moments += found
-    picked = pick(moments, args.top)
+    if args.reel:
+        # enough of the best to fill the reel
+        by_score = pick(moments, len(moments), args.per_game)
+        picked, total = [], 0
+        for m in by_score:
+            if total >= args.minutes * 60 * FPS:
+                break
+            picked.append(m)
+            total += m.end_frame - m.start_frame
+    else:
+        picked = pick(moments, args.top, args.per_game)
     kinds = {k: sum(m.kind == k for m in moments) for k in ('kill', 'read', 'string')}
     logger.info(f'{len(moments)} moments ({kinds}); picked {len(picked)}:')
     for m in picked:
@@ -418,6 +535,50 @@ def main() -> None:
         )
     if args.out:
         args.out.write_text(json.dumps([attr.asdict(m) for m in picked], indent=1))
+    if args.reel:
+        assert args.iso, 'rendering needs --iso'
+        font = (
+            args.font
+            or subprocess.run(
+                ['fc-match', '-f', '%{file}', 'sans:bold'], capture_output=True, text=True
+            ).stdout.strip()
+        )
+        clip_dir = args.reel.with_suffix('')
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        outs = [clip_dir / f'{i + 1:03d}.mp4' for i in range(len(picked))]
+        labels = [f'{i + 1}   vs {m.source}' for i, m in enumerate(picked)]
+        with ThreadPoolExecutor(args.n_workers) as pool:
+            ok = list(
+                pool.map(
+                    lambda x: render(x[0], x[1], args.playback, args.iso, args.height, x[2], font),
+                    zip(picked, outs, labels),
+                )
+            )
+        listing, parts, part, t = [], [], [], 0.0
+        for i, (m, o, good) in enumerate(zip(picked, outs, ok)):
+            if not good:
+                continue
+            if part and t + (m.end_frame - m.start_frame) / FPS > args.part_minutes * 60:
+                parts.append(part)
+                part, t = [], 0.0
+            listing.append(
+                attr.asdict(m) | {'number': i + 1, 'part': len(parts) + 1, 'at': round(t, 2)}
+            )
+            part.append(o)
+            t += (m.end_frame - m.start_frame) / FPS
+        if part:
+            parts.append(part)
+        bed = None
+        if args.music:
+            bed = clip_dir / 'music.flac'
+            music_bed(args.music, bed, args.music_volume)
+        offset = 0.0
+        for k, clips in enumerate(parts):
+            name = args.reel.with_name(f'{args.reel.stem}-{k + 1}{args.reel.suffix}')
+            reel(clips, name, args.crf, bed, offset)
+            offset += sum(duration(c) for c in clips)
+            logger.info(f'{name}: {len(clips)} clips, {name.stat().st_size // 1024} KiB')
+        args.reel.with_suffix('.json').write_text(json.dumps(listing, indent=1))
     if args.loop:
         assert args.iso, 'rendering needs --iso'
         clip_dir = args.loop.with_suffix('')
