@@ -8,18 +8,20 @@ loop: kill confirms, reads and fast strings, two seconds at most each, back to b
 highlights.py finds long combos and frames them with time to breathe; this looks for a handful
 of patterns and cuts tight around them:
 
-- a string: the victim hit again and again, each hit within STRING_GAP frames of the last
+- a string: the victim hit again and again, each hit within STRING_GAP frames of the last, or
+  within COMBO_GAP while the victim could hardly act (in hitstun, tumble, knocked down, teching,
+  grabbed or thrown for all but FREE_FRAMES of it): a throw, a tech chase, a juggle
 - a kill confirm: a string whose last hit takes the stock (the victim dies soon after it)
 - a read: the first hit lands while the victim is committed to a special (a side-B above all),
   an aerial, a smash or its landing lag
 - a shine into a finisher: Fox's or Falco's down-B, then within SHINE_LINK frames an up smash or
   an aerial that kills
 
-Each moment is scored on those and on its speed (hits per second), a low-percent kill and an
-offstage finish, and its clip runs from LEAD_IN frames before the first hit to a few frames
-after the death (or the last hit), never more than MAX_CLIP frames: a longer string loses its
-first hits, not its end. The best go into the loop, at most PER_GAME from a game, and kinds
-alternate. The agent is the player in the port named by the replays' directory
+Each moment is scored on those, on the damage it does and on its speed (hits per second), a
+low-percent kill and an offstage finish, and its clip runs from LEAD_IN frames before the first
+hit to a few frames after the death (or the last hit), never more than MAX_CLIP frames: a longer
+string loses its first hits, not its end. The best go into the loop, at most PER_GAME from a
+game, and kinds alternate. The agent is the player in the port named by the replays' directory
 (<p1>-v-<p2>, as eval writes them), or --port.
 
     python fax/eval/swag.py data/replays-ava/i10000 --agent i10000 --out data/logs/swag.json
@@ -69,6 +71,8 @@ from fax.eval.montage import (
 )
 
 STRING_GAP = 40  # frames between two hits of one string
+COMBO_GAP = 90  # or up to this many, if the victim was free to act for at most
+FREE_FRAMES = 20  # this many of them
 MULTI_HIT = 15  # percent going up again within this many frames, by the same move, is one hit
 KILL_AFTER = (
     300  # a death this soon after the last hit, none between, is its doing (star KOs: ~4 s)
@@ -94,6 +98,10 @@ ATTACKS, THROWS, SPECIALS, BLASTER = range(44, 70), range(212, 233), 341, range(
 COMMITTED = [(0x3A, 0x45), (0x46, 0x4A)]
 FIRST_OWN_STATE = 341  # specials and the like, per character, from here on
 SIDE_B = {'FX': (347, 352), 'FL': (347, 352)}  # illusion / phantasm, as in the decomp
+# a victim in these states can hardly act: tumble, hitstun, knocked down, teching, grabbed, thrown
+TRAPPED = np.zeros(400, bool)
+for lo, hi in [(38, 38), (75, 91), (183, 204), (223, 232), (239, 243)]:
+    TRAPPED[lo : hi + 1] = True
 
 
 @attr.s(auto_attribs=True)
@@ -109,6 +117,7 @@ class Moment:
     kill: bool
     moves: List[str]
     text: str = ''
+    damage: float = 0.0  # percent the string did
     source: str = ''  # the opponent, as the replays' directory names it
 
 
@@ -151,6 +160,15 @@ def _hits(victim: Dict[str, np.ndarray], attacker: Dict[str, np.ndarray]) -> Lis
     return out
 
 
+def _linked(victim: Dict[str, np.ndarray], a: int, b: int) -> bool:
+    """Is a hit at frame b part of the string whose last hit was at a?"""
+    if b - a <= STRING_GAP:
+        return True
+    states = victim['state'][a:b].astype(int)
+    trapped = TRAPPED[np.clip(states, 0, len(TRAPPED) - 1)]
+    return b - a <= COMBO_GAP and int((~trapped).sum()) <= FREE_FRAMES
+
+
 def _move(attacker: Dict[str, np.ndarray], frame: int) -> str:
     a = int(attacker['last_attack'][frame])
     specials = SPECIAL_NAMES.get(int(attacker['character'][frame]), {})
@@ -175,12 +193,12 @@ def find_moments(
     offstage = _offstage(victim, edge)
     hits = _hits(victim, attacker)
 
-    # strings: hits within STRING_GAP of each other, never across a stock
+    # strings: hits linked to the one before (see _linked), never across a stock
     strings: List[List[int]] = []
     for f in hits:
         if (
             strings
-            and f - strings[-1][-1] <= STRING_GAP
+            and _linked(victim, strings[-1][-1], f)
             and not ((deaths > strings[-1][-1]) & (deaths <= f)).any()
         ):
             strings[-1].append(f)
@@ -211,12 +229,14 @@ def find_moments(
         k = len(s)
         dur = max((last - first) / FPS, 0.25)
         moves = [_move(attacker, f) for f in s]
+        damage = float(victim['percent'][last] - victim['percent'][max(first - 1, 0)])
         score, tags = 0.0, []
         if k >= 2:
             score += 2.0 * (k - 1) ** 1.3
             score += 4.0 * min(1.0, (k - 1) / dur / 6.0)  # up to 6 hits a second
+            score += 0.08 * damage
         if k >= 3:
-            tags.append(f'{k} hits in {dur:.1f} s')
+            tags.append(f'{k} hits, {damage:.0f}%, in {dur:.1f} s')
         if kill:
             score += 6.0
             pct = float(victim['percent'][last])
@@ -259,7 +279,20 @@ def find_moments(
         )
         text = ', '.join(tags) or ' then '.join(moves)
         moments.append(
-            Moment(str(file.absolute()), port, start, end, score, kind, k, dur, kill, moves, text)
+            Moment(
+                str(file.absolute()),
+                port,
+                start,
+                end,
+                score,
+                kind,
+                k,
+                dur,
+                kill,
+                moves,
+                text,
+                damage=damage,
+            )
         )
     return moments
 
@@ -534,6 +567,12 @@ def main() -> None:
         '--tail', type=float, default=TAIL / FPS, help='Seconds after a death or hit.'
     )
     parser.add_argument(
+        '--min-hits',
+        type=int,
+        default=1,
+        help='Leave out moments with fewer hits (a kill confirm may have one fewer).',
+    )
+    parser.add_argument(
         '--exclude', nargs='*', default=[], help='Opponents (as source) to leave out.'
     )
     parser.add_argument('--reel', type=Path, help='Render a numbered review reel to this mp4.')
@@ -564,7 +603,7 @@ def main() -> None:
                 continue
             for m in found:
                 m.source = source
-            moments += found
+            moments += [m for m in found if m.hits + m.kill >= args.min_hits]
     if args.reel:
         # enough of the best to fill the reel
         by_score = pick(moments, len(moments), args.per_game)
