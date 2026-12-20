@@ -18,6 +18,17 @@ PROJECT = os.environ.get('WANDB_PROJECT', 'fax26-cast')
 OLD_IMITATION_PROJECT = 'fax26'  # where the runs before PROJECT went, when their records lack it
 
 
+def weights_file(weights: Path, agent: str) -> Path:
+    """An agent's weights: <run> is the run's own, <run>/<name> one of its checkpoints."""
+    run, _, name = agent.partition('/')
+    return weights / run / f'{name or run}.pth'
+
+
+def run_of(agent: str) -> str:
+    """The run an agent (<run> or <run>/<checkpoint>) is from."""
+    return agent.partition('/')[0]
+
+
 def run_info(weights: Path, run: str) -> Dict[str, Any]:
     """The run.json of the run `run` in the weights folder: {} for one without it."""
     path = weights / run / 'run.json'

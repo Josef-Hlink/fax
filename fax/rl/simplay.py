@@ -19,8 +19,16 @@ from loguru import logger
 
 from fax.config import get_cfg_defaults, setup_logger, with_model_cfg
 from fax.processing.preprocessor import Preprocessor
-from fax.rl.selfplay import opponent_runs, opponents, parse_config, play_and_learn, seat_plan
+from fax.rl.selfplay import (
+    opponent_runs,
+    opponents,
+    parse_config,
+    play_and_learn,
+    seat_characters,
+    seat_plan,
+)
 from fax.rl.sim import SimEnv, SimGames, SimShards
+from fax.utils.runs import weights_file
 
 
 def main() -> None:
@@ -42,18 +50,19 @@ def main() -> None:
 
     seats = seat_plan(rl.n_workers, rl.n_self, len(opponents(rl)))
     run_names = [rl.start, *opponent_runs(rl)]
-    weights = [cfg.paths.weights / r / f'{r}.pth' for r in run_names]
+    weights = [weights_file(cfg.paths.weights, r) for r in run_names]
     pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
     assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
 
     stop_file = Path('jdh/stop-rl').resolve()
     stop_file.unlink(missing_ok=True)
+    # each game's characters: dittos, or with opponent_character the anchors' own
+    pairs = seat_characters(rl, seats)
+    kw = dict(seed=rl.seed, data_dir=args.sim_data, character=rl.character, pairs=pairs)
     sim = (
-        SimShards(
-            rl.n_workers, args.shards, seed=rl.seed, data_dir=args.sim_data, character=rl.character
-        )
+        SimShards(rl.n_workers, args.shards, **kw)
         if args.shards > 1
-        else SimGames(rl.n_workers, seed=rl.seed, data_dir=args.sim_data, character=rl.character)
+        else SimGames(rl.n_workers, **kw)
     )
     try:
         play_and_learn(rl, cfg, seats, args.resume, stop_file, SimEnv(sim, pres, seats))

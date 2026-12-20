@@ -59,7 +59,7 @@ from fax.rl.stream import StreamingPolicy
 from fax.utils.cast import character
 from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
 from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
-from fax.utils.runs import PROJECT, line_of, run_info, summary_fields
+from fax.utils.runs import PROJECT, line_of, run_info, run_of, summary_fields, weights_file
 
 HEADS = ('c_stick', 'main_stick', 'buttons', 'shoulder')  # in the order they are decoded
 STOCK_REWARD = 1.0
@@ -71,9 +71,15 @@ INFO = ('p1_stock', 'p1_percent', 'p2_stock', 'p2_percent')
 @attr.s(auto_attribs=True)
 class RLConfig:
     name: str
-    start: str  # run name of the agent to start from
-    anchors: List[str]  # run names of the frozen opponents; the start agent is always one
-    character: str = 'FX'  # whose dittos: a code from cast.py (FX, MT), or libmelee's name
+    start: str  # the agent to start from: a run, or <run>/<checkpoint>
+    anchors: List[
+        str
+    ]  # the frozen opponents, as start; the start agent too, unless no_start_anchor
+    character: str = 'FX'  # the learner's: a code from cast.py (FX, MT), or libmelee's name
+    # the anchors' character, when not the learner's: an exploiter (a Marth against a frozen Fox)
+    opponent_character: str = ''
+    # leave the start agent out of the anchors, so only --anchors are played (and n_self dittos)
+    no_start_anchor: bool = False
     n_workers: int = 10
     n_self: int = 5
     rollout: int = 2048  # frames per player per iteration
@@ -121,6 +127,18 @@ def opponents(rl: RLConfig) -> List[str]:
 def opponent_runs(rl: RLConfig) -> List[str]:
     """Run names to load the opponents from: a league slot starts as the start agent."""
     return [*rl.anchors, *[rl.start] * rl.league]
+
+
+def seat_characters(rl: RLConfig, seats: List[Tuple[int, int]]) -> List[Tuple[str, str]]:
+    """The characters in port 1 and 2 of every game: the anchors play opponent_character (if
+    set), the learner and its league slots the learner's."""
+    mine = character(rl.character).code
+    theirs = character(rl.opponent_character).code if rl.opponent_character else mine
+
+    def of(model: int) -> str:
+        return theirs if 1 <= model <= len(rl.anchors) else mine
+
+    return [(of(a), of(b)) for a, b in seats]
 
 
 # ------------------------------------------------------------------------------------------
@@ -182,7 +200,7 @@ def log_probs(
 
 
 def load_agent(cfg: CFG, run: str, device: torch.device) -> Tuple[Model, Path, CFG]:
-    weights = cfg.paths.weights / run / f'{run}.pth'
+    weights = weights_file(cfg.paths.weights, run)
     stats = weights.with_suffix('.stats.json')
     agent_cfg = with_model_cfg(cfg, weights)
     model = Model(Preprocessor(agent_cfg, stats), agent_cfg)
@@ -365,7 +383,7 @@ class Learner:
         self.wandb_project = (
             old.get('wandb_project') or old.get('rl', {}).get('wandb_project') or rl.wandb_project
         )
-        self.group = old.get('group') or line_of(cfg.paths.weights, rl.start)
+        self.group = old.get('group') or line_of(cfg.paths.weights, run_of(rl.start))
         self.character = character(rl.character).code
         info = {
             'name': rl.name,
@@ -686,7 +704,7 @@ def play_and_learn(
     if rl.wandb:
         import wandb
 
-        start_matchup = run_info(cfg.paths.weights, rl.start).get('matchup')
+        start_matchup = run_info(cfg.paths.weights, run_of(rl.start)).get('matchup')
         writer = wandb.init(
             project=learner.wandb_project,
             name=rl.name,
@@ -1084,9 +1102,11 @@ def parse_config(
     parser.add_argument(
         '--name', required=True, help='Run name; weights go to data/weights/<name>/.'
     )
-    parser.add_argument('--start', required=True, help='Run name of the agent to start from.')
     parser.add_argument(
-        '--anchors', nargs='*', default=[], help='Other frozen opponents (run names).'
+        '--start', required=True, help='The agent to start from: <run> or <run>/<checkpoint>.'
+    )
+    parser.add_argument(
+        '--anchors', nargs='*', default=[], help='Other frozen opponents (as --start).'
     )
     parser.add_argument(
         '--resume', action='store_true', help='Go on from data/weights/<name>/ckpt.pt.'
@@ -1104,8 +1124,12 @@ def parse_config(
         extra(parser)
     args = parser.parse_args()
     values = {f.name: getattr(args, f.name) for f in attr.fields(RLConfig)}
-    values['anchors'] = [args.start, *[a for a in args.anchors if a != args.start]]
-    return RLConfig(**values), args
+    others = [a for a in args.anchors if a != args.start]
+    values['anchors'] = others if values['no_start_anchor'] else [args.start, *others]
+    rl = RLConfig(**values)
+    assert rl.anchors or rl.league or rl.n_self == rl.n_workers, 'games with no opponent'
+    assert not (rl.opponent_character and rl.league), 'league slots play the learner'
+    return rl, args
 
 
 def main() -> None:
@@ -1118,9 +1142,10 @@ def main() -> None:
 
     seats = seat_plan(rl.n_workers, rl.n_self, len(opponents(rl)))
     run_names = [rl.start, *opponent_runs(rl)]
-    weights = [cfg.paths.weights / r / f'{r}.pth' for r in run_names]
+    weights = [weights_file(cfg.paths.weights, r) for r in run_names]
     pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
     assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
+    pairs = seat_characters(rl, seats)
     seat_names = ['learner', *opponents(rl)]
     logger.info('Seats: ' + ', '.join(f'{seat_names[a]} v {seat_names[b]}' for a, b in seats))
 
@@ -1165,7 +1190,6 @@ def main() -> None:
 
     replay_root = cfg.paths.replays / 'rl' / rl.name
     ports = find_open_udp_ports(n)
-    melee_name = character(rl.character).melee
     workers = []
     for w, (a, b) in enumerate(seats):
         replay_dir = replay_root / f'{w:03d}'
@@ -1176,7 +1200,9 @@ def main() -> None:
                 cfg=cfg,
                 rank=w,
                 port=ports[w],
-                matchup=Matchup('BATTLEFIELD', melee_name, melee_name, 0, 1),
+                matchup=Matchup(
+                    'BATTLEFIELD', character(pairs[w][0]).melee, character(pairs[w][1]).melee, 0, 1
+                ),
                 replay_dir=replay_dir,
                 preprocessors=(pres[a], pres[b]),
                 shared_input=shared_input,
