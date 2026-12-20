@@ -228,8 +228,14 @@ def find_moments(file: Path, port: int) -> List[Moment]:
 
 
 def port_of(file: Path, agent: str) -> Optional[int]:
-    """The agent's port from the <p1>-v-<p2> directory a replay is under."""
+    """
+    The agent's port from the directory a replay is under: <p1>-v-<p2> with the agent's name,
+    or a name ending in -p1 or -p2, the agent's port (as eval rounds with the agent in both
+    ports write them).
+    """
     for part in reversed(file.parts):
+        if part.endswith(('-p1', '-p2')):
+            return int(part[-1]) - 1
         if '-v-' in part:
             p1, p2 = part.split('-v-', 1)
             if p1 == agent:
@@ -373,7 +379,9 @@ def main() -> None:
     parser.add_argument(
         'replays', type=Path, nargs='+', help='Directories of replays (searched recursively).'
     )
-    parser.add_argument('--agent', help="The agent's name in the <p1>-v-<p2> directories.")
+    parser.add_argument(
+        '--agent', default='', help="The agent's name in <p1>-v-<p2> directories, if they are."
+    )
     parser.add_argument('--port', type=int, choices=(0, 1), help='Or its port in every replay.')
     parser.add_argument('--out', type=Path, help='Write the picked moments here (JSON).')
     parser.add_argument('--top', type=int, default=10)
@@ -388,7 +396,6 @@ def main() -> None:
     parser.add_argument('--crf', type=int, default=27)
     parser.add_argument('--n-workers', type=int, default=4)
     args = parser.parse_args()
-    assert args.agent or args.port is not None, 'name the agent (--agent) or its port (--port)'
 
     files = sorted({f for d in args.replays for f in d.rglob('*.slp')})
     jobs = []
