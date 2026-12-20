@@ -16,6 +16,10 @@ from what the learner's players did:
 - the policy learns with PPO's clipped objective; the log-probabilities are recomputed on the
   same windows the update sees, so the old and new policy are compared in like contexts
 
+With `repeat` k > 1 the learner decides only on one frame in k and holds that input until the
+next, as a player holds a stick: from random weights a fresh input every frame only jitters. It
+still sees every frame; only the frames it decided on are scored.
+
 The emulators wait while it learns (their input is blocking), so no frame is played by an
 out-of-date policy. Workers [0, n_self) play the learner against itself, both players
 learning; the others play it against the anchors in turn, the learner in port 1 or 2.
@@ -100,6 +104,13 @@ class RLConfig:
     # with sliding: learn in a thread while the next rollout plays, played by a copy of the
     # policy one update behind; the old log-probabilities come from the weights that played
     overlap: bool = False
+    # the learner holds each input it samples for this many frames: it decides on one frame in
+    # `repeat`, and only those frames are scored (their advantages cover the held frames)
+    repeat: int = 1
+    # the entropy bonus goes linearly from `entropy` to `entropy_end` over `entropy_decay`
+    # iterations (0: it stays at `entropy`)
+    entropy_end: float = 0.0
+    entropy_decay: int = 0
 
 
 def opponents(rl: RLConfig) -> List[str]:
@@ -392,11 +403,14 @@ class Learner:
         return torch.stack(rows_in), torch.stack(rows_act), torch.stack(masks), index
 
     def update(
-        self, inputs: TensorDict, actions: TensorDict, rewards, dones, game, n_context
+        self, inputs: TensorDict, actions: TensorDict, rewards, dones, game, n_context, decided=None
     ) -> Dict[str, float]:
-        """One PPO update from the players' frames: inputs and actions (R, T), rewards (R, T)."""
+        """One PPO update from the players' frames: inputs and actions (R, T), rewards (R, T);
+        `decided` (R, T), the frames the policy chose its input on (default: all)."""
         rl = self.rl
         R, T = rewards.shape
+        if decided is None:
+            decided = torch.ones(R, T, dtype=torch.bool, device=self.device)
         if rl.sliding:
             # each player's frames as one sequence; scored from n_context on
             items = [(r, 0, n_context[r], T) for r in range(R)]
@@ -443,7 +457,13 @@ class Learner:
         scored = torch.zeros(R, T, dtype=torch.bool, device=self.device)
         for r in range(R):
             scored[r, n_context[r] :] = True
-        a_mean, a_std = adv[scored].mean(), adv[scored].std() + 1e-8
+        chosen = scored & decided
+        a_mean, a_std = adv[chosen].mean(), adv[chosen].std() + 1e-8
+        entropy_coef = rl.entropy
+        if rl.entropy_decay:
+            entropy_coef += (rl.entropy_end - rl.entropy) * min(
+                1.0, self.iteration / rl.entropy_decay
+            )
 
         learn_policy = self.iteration >= rl.value_warmup
         stats: Dict[str, List[float]] = {
@@ -459,10 +479,12 @@ class Learner:
                 sel_adv = torch.zeros(m.shape, device=self.device)
                 sel_ret = torch.zeros(m.shape, device=self.device)
                 sel_old = torch.zeros(m.shape, device=self.device)
+                pm = torch.zeros(m.shape, dtype=torch.bool, device=self.device)  # policy's frames
                 for b, (row, first, end) in enumerate(index):
                     sel_adv[b][m[b]] = (adv[row, first:end] - a_mean) / a_std
                     sel_ret[b][m[b]] = returns[row, first:end]
                     sel_old[b][m[b]] = old_logp[row, first:end]
+                    pm[b][m[b]] = decided[row, first:end]
                 with self.autocast():
                     v = self.value_fwd(x, g).float()
                 value_loss = ((v - sel_ret) ** 2)[m].mean()
@@ -480,17 +502,17 @@ class Learner:
                 surrogate = torch.min(
                     ratio * sel_adv, ratio.clamp(1 - rl.clip, 1 + rl.clip) * sel_adv
                 )
-                policy_loss = -surrogate[m].mean() - rl.entropy * ent[m].mean()
+                policy_loss = -surrogate[pm].mean() - entropy_coef * ent[pm].mean()
                 self.opt.zero_grad(set_to_none=True)
                 policy_loss.backward()
                 nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
                 self.opt.step()
                 with torch.no_grad():
                     stats['policy_loss'].append(policy_loss.item())
-                    stats['entropy'].append(ent[m].mean().item())
-                    stats['approx_kl'].append(((ratio - 1) - torch.log(ratio))[m].mean().item())
+                    stats['entropy'].append(ent[pm].mean().item())
+                    stats['approx_kl'].append(((ratio - 1) - torch.log(ratio))[pm].mean().item())
                     stats['clip_frac'].append(
-                        ((ratio - 1).abs() > rl.clip)[m].float().mean().item()
+                        ((ratio - 1).abs() > rl.clip)[pm].float().mean().item()
                     )
         self.policy.eval()
         self.value.eval()
@@ -499,6 +521,8 @@ class Learner:
         out['reward_per_min'] = float(rewards[scored].sum() / scored.sum() * 3600)
         out['value_mean'] = float(values[scored].mean())
         out['windows'] = len(items)
+        out['entropy_coef'] = entropy_coef
+        out['decided_share'] = float(chosen.sum() / scored.sum())
         return out
 
     def save(self, tag: Optional[str] = None) -> Path:
@@ -728,6 +752,13 @@ def play_and_learn(
     )
     rec_info = torch.zeros(n, C + T, len(INFO), device=device)
     rec_game = torch.full((n, C + T), -1, dtype=torch.long, device=device)
+    rec_decided = torch.ones(R, C + T, dtype=torch.bool, device=device)
+    # with repeat: the learner's last outputs (in the order of learn_pos) and the frames each
+    # row still holds them; 0 means it decides on this frame
+    assert rl.repeat >= 1, 'repeat must be at least 1'
+    held: Optional[TensorDict] = None
+    hold_left = torch.zeros(R, dtype=torch.long, device=device)
+    learn_game = learn_rows % n
 
     # results of finished games: per game, (learner seat(s), opponent)
     results: Dict[str, deque] = {a: deque(maxlen=200) for a in opponents(rl)}
@@ -765,6 +796,7 @@ def play_and_learn(
             for r in (w, n + w):
                 if streams:
                     streams[int(row_stream[r])].reset(row_pos[r : r + 1].to(device))
+            hold_left[learn_game == w] = 0
         full = n_frames >= seq_len
         idx = n_frames.clamp(max=seq_len - 1)
         for key, win in window.items():
@@ -784,6 +816,14 @@ def play_and_learn(
                     [infer[m](window[g], temperature=1.0)[ar, idx[g]] for m, g, ar in played],
                     dim=0,
                 )  # type: ignore
+        decided = hold_left == 0
+        if rl.repeat > 1:
+            if held is not None:
+                keep = ~decided
+                for h in HEADS:
+                    out[h][learn_pos[keep]] = held[h][keep]
+            held = out[learn_pos].clone()
+            hold_left = torch.where(decided, rl.repeat - 1, hold_left - 1)
         wait_start = time.perf_counter()
         games.send(out, order)
         waited += time.perf_counter() - wait_start
@@ -798,11 +838,12 @@ def play_and_learn(
             ).float()
         rec_info[:, k] = info.to(device)
         rec_game[:, k] = game_id
+        rec_decided[:, k] = decided
         t += 1
         frames_played += n
 
         if t >= T:
-            rec = (rec_inputs, rec_actions, rec_info, rec_game)
+            rec = (rec_inputs, rec_actions, rec_info, rec_game, rec_decided)
             if rl.overlap:
                 # the update under way (from the rollout before) has to end first
                 join_start = time.time()
@@ -931,7 +972,7 @@ def update_from(
 ) -> Dict[str, float]:
     """One PPO update from a rollout's records: inputs and actions of the learner's rows, info
     and game ids of every game, the first C frames context."""
-    rec_inputs, rec_actions, rec_info, rec_game = rec
+    rec_inputs, rec_actions, rec_info, rec_game, rec_decided = rec
     device = rec_info.device
     learn_start = time.time()
     R, CT = rec_inputs.shape
@@ -960,6 +1001,7 @@ def update_from(
         dones[:, lo:],
         game[:, lo:],
         [C - lo] * R,
+        rec_decided[:, lo:],
     )
     stats['learn_seconds'] = time.time() - learn_start
     return stats
@@ -1009,12 +1051,13 @@ def report(
 
 def shift_context(rec: tuple, C: int, T: int) -> None:
     """The last C frames of the records become the next rollout's context."""
-    rec_inputs, rec_actions, rec_info, rec_game = rec
+    rec_inputs, rec_actions, rec_info, rec_game, rec_decided = rec
     rec_inputs[:, :C] = rec_inputs[:, T:].clone()
     for h in HEADS:
         rec_actions[h][:, :C] = rec_actions[h][:, T:].clone()
     rec_info[:, :C] = rec_info[:, T:].clone()
     rec_game[:, :C] = rec_game[:, T:].clone()
+    rec_decided[:, :C] = rec_decided[:, T:].clone()
 
 
 # ------------------------------------------------------------------------------------------
