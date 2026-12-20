@@ -34,6 +34,7 @@ them, in parts of at most --part-minutes, with a JSON list of what each number i
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -69,7 +70,9 @@ from fax.eval.montage import (
 
 STRING_GAP = 40  # frames between two hits of one string
 MULTI_HIT = 15  # percent going up again within this many frames, by the same move, is one hit
-KILL_AFTER = 110  # a death this soon after the last hit is that hit's doing
+KILL_AFTER = (
+    300  # a death this soon after the last hit, none between, is its doing (star KOs: ~4 s)
+)
 SHINE_LINK = 30  # frames from a shine to the finisher it leads into
 LEAD_IN = 18  # frames shown before the first hit
 TAIL = 8  # and after the death or the last hit
@@ -83,6 +86,10 @@ LASER, PUMMEL = 18, 52
 DULL = {LASER, PUMMEL}  # Fox's and Falco's neutral B and a pummel make no string look good
 SHINERS = {'FX', 'FL'}
 SHINER_IDS = {1, 22}  # their internal IDs
+ZELDA = 19  # internal ID
+# action states a hit can come from: attacks (jab to aerials), grabs and throws, specials; for Fox
+# and Falco not the blaster, whose shots land long after (a stale last attack would name them)
+ATTACKS, THROWS, SPECIALS, BLASTER = range(44, 70), range(212, 233), 341, range(341, 347)
 # a victim in these states has committed to something: aerials, smashes, their landing lag
 COMMITTED = [(0x3A, 0x45), (0x46, 0x4A)]
 FIRST_OWN_STATE = 341  # specials and the like, per character, from here on
@@ -114,6 +121,16 @@ def _code(internal: int) -> str:
     return '?'
 
 
+def _attacking(attacker: Dict[str, np.ndarray], f: int) -> bool:
+    """Was the attacker in an attacking action at frame f or the 3 before?"""
+    shiner = int(attacker['character'][f]) in SHINER_IDS
+    for s in attacker['state'][max(0, f - 3) : f + 1]:
+        s = int(s)
+        if s in ATTACKS or s in THROWS or (s >= SPECIALS and not (shiner and s in BLASTER)):
+            return True
+    return False
+
+
 def _hits(victim: Dict[str, np.ndarray], attacker: Dict[str, np.ndarray]) -> List[int]:
     """Frames the victim's percent went up, a multi-hit move counted once."""
     up = np.flatnonzero(np.diff(victim['percent']) > 0) + 1
@@ -122,8 +139,14 @@ def _hits(victim: Dict[str, np.ndarray], attacker: Dict[str, np.ndarray]) -> Lis
         move = attacker['last_attack'][f]
         if move < 2 or (move in DULL and int(attacker['character'][f]) in SHINER_IDS):
             continue  # 0 and 1 are no attack: a fall, the ledge
-        if out and f - out[-1] < MULTI_HIT and move == attacker['last_attack'][out[-1]]:
-            continue
+        if not _attacking(attacker, f):
+            continue  # a laser or an item, from a distance
+        if out and move == attacker['last_attack'][out[-1]]:
+            if f - out[-1] < MULTI_HIT:
+                continue
+            state, age = attacker['state'][out[-1] : f + 1], attacker['age'][out[-1] : f + 1]
+            if (state == state[0]).all() and (np.diff(age) > 0).all():
+                continue  # still the same action: an up throw's lasers, a multi-hit aerial
         out.append(int(f))
     return out
 
@@ -134,7 +157,9 @@ def _move(attacker: Dict[str, np.ndarray], frame: int) -> str:
     return specials.get(a) or MOVE_NAMES.get(a, f'move {a}')
 
 
-def find_moments(file: Path, port: int, max_clip: int = MAX_CLIP) -> List[Moment]:
+def find_moments(
+    file: Path, port: int, max_clip: int = MAX_CLIP, lead_in: int = LEAD_IN, tail: int = TAIL
+) -> List[Moment]:
     """Every scored moment of the player in `port` in one replay."""
     game = read_game(file)
     if game is None:
@@ -165,18 +190,22 @@ def find_moments(file: Path, port: int, max_clip: int = MAX_CLIP) -> List[Moment
     moments: List[Moment] = []
     for s in strings:
         last = s[-1]
-        after = deaths[(deaths > last) & (deaths <= last + KILL_AFTER)]
+        later = [f for f in hits if f > last]
+        until = min(last + KILL_AFTER, later[0] if later else n)
+        after = deaths[(deaths > last) & (deaths <= until)]
         kill = len(after) > 0
         finish = int(after[0]) if kill else last
         # the clip: up to MAX_CLIP frames back from the end; a longer string loses its first hits
-        end = min(finish + TAIL, n - 1)
-        start = max(s[0] - LEAD_IN, end - max_clip, 0)
-        s = [f for f in s if f >= start + LEAD_IN // 2]
+        end = min(finish + tail, n - 1)
+        start = max(s[0] - lead_in, end - max_clip, 0)
+        s = [f for f in s if f >= start + min(lead_in, LEAD_IN) // 2]
         if not s:
             continue
         first = s[0]
         if end - start < MIN_CLIP:
             start = max(0, end - MIN_CLIP)
+        if (victim['character'][start : end + 1] == ZELDA).any():
+            continue  # the Sheik agent starts Dolphin games as Zelda till it transforms: no fight
         if ((own_deaths >= start) & (own_deaths <= end)).any():
             continue  # it lost a stock in the clip: not the look we want
         k = len(s)
@@ -244,6 +273,12 @@ def source_of(file: Path, agent: str) -> str:
             p1, p2 = part.split('-v-', 1)
             return p2 if p1 == agent else p1
     return ''
+
+
+def opponent_label(source: str) -> str:
+    """A source as the label shows it: falcon2 and i6500-b are second rounds of falcon and i6500."""
+    name = source.split('-')[0]
+    return name if re.fullmatch(r'i\d+', name) else re.sub(r'\d+$', '', name)
 
 
 def port_of(file: Path, agent: str) -> Optional[int]:
@@ -492,6 +527,15 @@ def main() -> None:
     parser.add_argument('--n-workers', type=int, default=4)
     parser.add_argument('--max-seconds', type=float, default=MAX_CLIP / FPS)
     parser.add_argument('--per-game', type=int, default=PER_GAME)
+    parser.add_argument(
+        '--lead-in', type=float, default=LEAD_IN / FPS, help='Seconds before a hit.'
+    )
+    parser.add_argument(
+        '--tail', type=float, default=TAIL / FPS, help='Seconds after a death or hit.'
+    )
+    parser.add_argument(
+        '--exclude', nargs='*', default=[], help='Opponents (as source) to leave out.'
+    )
     parser.add_argument('--reel', type=Path, help='Render a numbered review reel to this mp4.')
     parser.add_argument('--minutes', type=float, default=10.0, help="The reel's length.")
     parser.add_argument('--part-minutes', type=float, default=4.0)
@@ -500,6 +544,7 @@ def main() -> None:
     parser.add_argument('--font', default=None)
     args = parser.parse_args()
     max_clip = int(args.max_seconds * FPS)
+    lead_in, tail = int(args.lead_in * FPS), int(args.tail * FPS)
 
     files = sorted({f for d in args.replays for f in d.rglob('*.slp')})
     jobs = []
@@ -511,9 +556,14 @@ def main() -> None:
     moments: List[Moment] = []
     with ProcessPoolExecutor(args.n_workers) as pool:
         files_, ports = zip(*jobs)
-        for f, found in zip(files_, pool.map(find_moments, files_, ports, [max_clip] * len(jobs))):
+        n = len(jobs)
+        found_all = pool.map(find_moments, files_, ports, [max_clip] * n, [lead_in] * n, [tail] * n)
+        for f, found in zip(files_, found_all):
+            source = source_of(f, args.agent)
+            if source in args.exclude:
+                continue
             for m in found:
-                m.source = source_of(f, args.agent)
+                m.source = source
             moments += found
     if args.reel:
         # enough of the best to fill the reel
@@ -546,7 +596,7 @@ def main() -> None:
         clip_dir = args.reel.with_suffix('')
         clip_dir.mkdir(parents=True, exist_ok=True)
         outs = [clip_dir / f'{i + 1:03d}.mp4' for i in range(len(picked))]
-        labels = [f'{i + 1}   vs {m.source}' for i, m in enumerate(picked)]
+        labels = [f'{i + 1}   vs {opponent_label(m.source)}' for i, m in enumerate(picked)]
         with ThreadPoolExecutor(args.n_workers) as pool:
             ok = list(
                 pool.map(
