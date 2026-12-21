@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import cast
+from typing import Tuple, cast
 
 import torch
 import torch.nn as nn
@@ -423,6 +423,10 @@ class _CausalSelfAttentionRelativePosition(nn.Module):
         return self.resid_dropout(self.c_proj(w.merge(y, B)))
 
 
+# frames of the sliding pass's precomputed RoPE angles (rollout plus context is ~1.5k)
+SLIDING_TABLE = 4096
+
+
 class _CausalSelfAttentionRoPE(nn.Module):
     """
     Self-attention with rotary position embeddings (RoPE), causal mask. Each query and key is
@@ -452,6 +456,18 @@ class _CausalSelfAttentionRoPE(nn.Module):
         self.sin: torch.Tensor
         self.register_buffer('cos', angles.cos().repeat(1, 2), persistent=False)  # (L, hs)
         self.register_buffer('sin', angles.sin().repeat(1, 2), persistent=False)
+        # sliding's angles, computed in float64 once: computed in the pass, they fuse into the
+        # kernel that rotates every query and key, a float64 cos and sin per element
+        cos, sin = self.sliding_angles(SLIDING_TABLE, torch.device('cpu'))
+        self.sliding_cos: torch.Tensor
+        self.sliding_sin: torch.Tensor
+        self.register_buffer('sliding_cos', cos, persistent=False)  # (SLIDING_TABLE, hs)
+        self.register_buffer('sliding_sin', sin, persistent=False)
+
+    def sliding_angles(self, T: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        inv_freq = 1.0 / (10000 ** (torch.arange(0, self.hs, 2, device=device).double() / self.hs))
+        angles = torch.outer(torch.arange(T, device=device).double(), inv_freq)
+        return angles.cos().repeat(1, 2).float(), angles.sin().repeat(1, 2).float()
 
     def rotate(self, x: torch.Tensor) -> torch.Tensor:
         L = x.size(-2)
@@ -482,11 +498,10 @@ class _CausalSelfAttentionRoPE(nn.Module):
         q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
         q = q.view(B, T, self.n_heads, self.hs).transpose(1, 2)
         k = k.view(B, T, self.n_heads, self.hs).transpose(1, 2)
-        inv_freq = 1.0 / (
-            10000 ** (torch.arange(0, self.hs, 2, device=x.device).double() / self.hs)
-        )
-        angles = torch.outer(torch.arange(T, device=x.device).double(), inv_freq)
-        cos, sin = angles.cos().repeat(1, 2).float(), angles.sin().repeat(1, 2).float()
+        if T <= SLIDING_TABLE:
+            cos, sin = self.sliding_cos[:T], self.sliding_sin[:T]
+        else:
+            cos, sin = self.sliding_angles(T, x.device)
         q1, q2 = q.chunk(2, dim=-1)
         k1, k2 = k.chunk(2, dim=-1)
         q = (q * cos + torch.cat((-q2, q1), dim=-1) * sin).to(q.dtype)
