@@ -64,6 +64,7 @@ def main() -> None:
         character=rl.character,
         pairs=pairs,
         stages=rl.stages,
+        sdi_cap=rl.sdi_cap,
     )
     sim = (
         SimShards(rl.n_workers, args.shards, **kw)

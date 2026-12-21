@@ -120,6 +120,7 @@ class EvalCFG:
     character: str
     temperature: float
     stages: str
+    sdi_cap: int
 
 
 @attr.s(auto_attribs=True, frozen=True)

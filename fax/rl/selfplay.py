@@ -83,6 +83,8 @@ class RLConfig:
     no_start_anchor: bool = False
     # each game's stage: 'mix' (the ranked archive's), one or several (fax/utils/stages.py)
     stages: str = 'BATTLEFIELD'
+    # at most this many SDIs per hitlag window for every player (fax/rl/sdi_cap.py); -1: no cap
+    sdi_cap: int = -1
     n_workers: int = 10
     n_self: int = 5
     rollout: int = 2048  # frames per player per iteration
@@ -229,6 +231,7 @@ def emulator_worker(
     output_ready: EventType,
     new_game: EventType,
     stop: EventType,
+    sdi_cap: int = -1,
 ) -> None:
     """
     Plays games without end: both players are agents, port 1 reads row `rank` of the shared
@@ -247,6 +250,7 @@ def emulator_worker(
             matchup=matchup,
             enable_ffw=False,
             max_steps=1_000_000_000,
+            sdi_cap=sdi_cap,
         )
         try:
             games = manager.run_game(cfg.paths.iso)
@@ -1218,6 +1222,7 @@ def main() -> None:
                 output_ready=output_ready[w],
                 new_game=new_game[w],
                 stop=stops[w],
+                sdi_cap=rl.sdi_cap,
             ),
         )
         p.start()

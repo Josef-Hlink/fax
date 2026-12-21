@@ -54,3 +54,4 @@ ffw = false
 character = "FOX"
 temperature = 1.0
 stages = "BATTLEFIELD"
+sdi-cap = -1

@@ -39,6 +39,7 @@ import torch
 from tensordict import TensorDict
 
 from fax.processing.preprocessor import Preprocessor
+from fax.rl.sdi_cap import SdiCap, stick_axes
 from fax.utils.cast import character as cast_character
 from fax.utils.constants import (
     INCLUDED_BUTTONS,
@@ -112,8 +113,12 @@ class SimGames:
         character: str = 'FOX',
         pairs: Optional[Sequence[Tuple[str, str]]] = None,
         stages: str = 'BATTLEFIELD',
+        sdi_cap: int = -1,
     ):
         self.n = n
+        # at most this many SDIs per hitlag window for each player (sdi_cap.py); -1: no cap
+        self.sdi_caps = [SdiCap(n, sdi_cap) for _ in PLAYERS] if sdi_cap >= 0 else None
+        self.sent_main = np.full((2, n, 2), 0.5, np.float32)  # the main stick each player sent last
         self.stage_p = stage_weights(stages)
         self.stage = np.zeros(n, dtype=np.int64)  # each lane's current game: its place in STAGES
         pairs = pairs if pairs is not None else [(character, character)] * n
@@ -154,7 +159,13 @@ class SimGames:
         self.applied[player] = heads
         p = self.env.current_action_frame['players'][:, player]
         button = heads[:, 0]
-        main = STICK_CENTERS[heads[:, 1]]
+        main = STICK_CENTERS[heads[:, 1]].astype(np.float32)
+        if self.sdi_caps is not None:
+            s = self.env.current_frame['slots'][:, player]
+            axes = stick_axes(main)
+            hold = self.sdi_caps[player].filter(axes, s['action_id'], s['hitlag'])
+            main[hold] = self.sent_main[player, hold]
+        self.sent_main[player] = main
         c = STICK_CENTERS[heads[:, 2]]
         # in Dolphin, the analog trigger never reaches the game through the pipes: a light press
         # does nothing, a full one only by the L click eval adds (send_controller_inputs)
@@ -186,6 +197,10 @@ class SimGames:
         self.last_terminal = terminal
         if fresh.any():
             self.games[fresh] += 1
+            if self.sdi_caps is not None:
+                for cap in self.sdi_caps:
+                    cap.reset(fresh)
+            self.sent_main[:, fresh] = 0.5
             self.applied[:, fresh, 0] = NO_BUTTON
             self.applied[:, fresh, 1:] = 0
         return fresh, terminal
@@ -291,6 +306,7 @@ def _shard(
     character: str,
     pairs: Optional[Sequence[Tuple[str, str]]] = None,
     stages: str = 'BATTLEFIELD',
+    sdi_cap: int = -1,
 ) -> None:
     """A worker of SimShards: steps its own SimGames whenever it is sent the heads to play."""
     sim = SimGames(
@@ -300,6 +316,7 @@ def _shard(
         character=character,
         pairs=pairs,
         stages=stages,
+        sdi_cap=sdi_cap,
     )
     try:
         conn.send((sim.feature_arrays(), sim.info_array(), np.zeros(n, dtype=np.bool_)))
@@ -330,6 +347,7 @@ class SimShards:
         character: str = 'FOX',
         pairs: Optional[Sequence[Tuple[str, str]]] = None,
         stages: str = 'BATTLEFIELD',
+        sdi_cap: int = -1,
     ) -> None:
         import multiprocessing as mp
 
@@ -350,6 +368,7 @@ class SimShards:
                     character,
                     None if pairs is None else list(pairs[self.bounds[i] : self.bounds[i + 1]]),
                     stages,
+                    sdi_cap,
                 ),
                 daemon=True,
             )

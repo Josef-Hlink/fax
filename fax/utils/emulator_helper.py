@@ -18,9 +18,11 @@ from typing import IO, Any, Dict, Generator, List, Optional, Tuple
 
 import attr
 import melee
+import numpy as np
 import psutil
 from loguru import logger
 
+from fax.rl.sdi_cap import SdiCap, stick_axes
 from fax.utils.constants import ORIGINAL_BUTTONS, PLAYER_1_PORT, PLAYER_2_PORT, Player, get_opponent
 
 
@@ -345,9 +347,14 @@ class EmulatorManager:
     enable_ffw: bool = True
     debug: bool = False
     n_resyncs: int = 0
+    sdi_cap: int = -1  # at most this many SDIs per hitlag window for each player (sdi_cap.py)
 
     def __attrs_post_init__(self) -> None:
         self.console_logger = melee.Logger() if self.debug else None
+        # the ego's and the opponent's: their cap, and the main stick each sent last
+        self.ports = (_get_console_port(self.player), _get_console_port(get_opponent(self.player)))
+        self.sdi_caps = [SdiCap(1, self.sdi_cap) for _ in self.ports] if self.sdi_cap >= 0 else None
+        self.sent_main = [(0.5, 0.5), (0.5, 0.5)]
         console_kwargs = get_headless_console_kwargs(
             emulator_path=self.emulator_path,
             enable_ffw=self.enable_ffw,
@@ -376,6 +383,22 @@ class EmulatorManager:
             costume_1=self.matchup.ego_costume,
             costume_2=self.matchup.opponent_costume,
         )
+
+    def _cap_sdi(self, k: int, inputs: Dict[str, Any], gamestate: melee.GameState) -> None:
+        """Player k's main stick in `inputs`, held at last frame's if it would SDI past the cap."""
+        player = gamestate.players.get(self.ports[k])
+        if player is None:
+            return
+        main = (float(inputs['main_stick'][0]), float(inputs['main_stick'][1]))
+        hold = self.sdi_caps[k].filter(
+            stick_axes(np.array([main])),
+            np.array([player.action.value]),
+            np.array([player.hitlag_left], np.float32),
+        )
+        if hold[0]:
+            main = self.sent_main[k]
+            inputs['main_stick'] = main
+        self.sent_main[k] = main
 
     def _queued_gamestate(self) -> melee.GameState | None:
         """The next frame, if the game has already sent all of it; does not wait or flush."""
@@ -455,6 +478,10 @@ class EmulatorManager:
                         # held in the menus, where a stick or B takes the cursor anywhere
                         for controller in (self.ego_controller, self.opponent_controller):
                             controller.release_all()
+                        if self.sdi_caps is not None:
+                            for cap in self.sdi_caps:
+                                cap.reset(np.arange(1))
+                            self.sent_main = [(0.5, 0.5), (0.5, 0.5)]
                     else:
                         self.menu_helper.select_character_and_stage(gamestate)
                     menu_frames += 1
@@ -477,6 +504,10 @@ class EmulatorManager:
                         logger.debug('Controller inputs are None')
                     else:
                         ego_controller_inputs, opponent_controller_inputs = controller_inputs
+                        if self.sdi_caps is not None:
+                            for k, inputs in enumerate(controller_inputs):
+                                if inputs is not None:
+                                    self._cap_sdi(k, inputs, gamestate)
                         send_controller_inputs(self.ego_controller, ego_controller_inputs)
                         if opponent_controller_inputs is not None:
                             send_controller_inputs(

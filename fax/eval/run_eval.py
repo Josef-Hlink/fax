@@ -81,6 +81,7 @@ def cpu_worker(
             matchup=matchup,
             enable_ffw=cfg.eval.ffw,
             debug=debug,
+            sdi_cap=cfg.eval.sdi_cap,
         )
         try:
             gamestate_generator = emulator_manager.run_game(iso_path)

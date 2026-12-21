@@ -81,6 +81,12 @@ def main() -> None:
         default='BATTLEFIELD',
         help="Every game's stage: 'mix' (the ranked archive's), one or several (fax/rl/sim.py).",
     )
+    parser.add_argument(
+        '--sdi-cap',
+        type=int,
+        default=-1,
+        help='At most this many SDIs per hitlag window for every player (fax/rl/sdi_cap.py).',
+    )
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
     parser.add_argument(
         '--wandb', action='store_true', help="Log the result as an eval run in a's line."
@@ -127,6 +133,7 @@ def main() -> None:
             character=args.character,
             pairs=pairs,
             stages=args.stages,
+            sdi_cap=args.sdi_cap,
         )
         if args.shards > 1
         else SimGames(
@@ -136,6 +143,7 @@ def main() -> None:
             character=args.character,
             pairs=pairs,
             stages=args.stages,
+            sdi_cap=args.sdi_cap,
         )
     )
     env = SimEnv(sim, [m.preprocessor for m in models], seats)
@@ -260,6 +268,13 @@ def main() -> None:
                 won = sum(g['winner'] == m for g in here)
                 by_stage[stage] = {'wins': won, 'games': len(here), 'ci': wilson(won, len(here))}
         summary['agents'][name]['by_stage'] = by_stage
+    if getattr(sim, 'sdi_caps', None):  # SimGames in this process (--shards 1): the cap's counts
+        per_window = sum(c.per_window for c in sim.sdi_caps)
+        summary['sdi'] = {
+            'cap': args.sdi_cap,
+            'held': sum(c.capped for c in sim.sdi_caps),
+            'windows_by_sdis': {i: int(k) for i, k in enumerate(per_window) if k},
+        }
     summary['frames_per_second'] = round(steps * n / (time.time() - start))
     print(json.dumps(summary, indent=1))
     if args.out:
