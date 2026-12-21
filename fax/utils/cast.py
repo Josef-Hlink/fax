@@ -94,8 +94,11 @@ def learner(matchup: str) -> Optional[Character]:
 
 
 def is_learner_set(matchup: str) -> bool:
-    """A set that names the players it learns from per game in egos.npy: XvA and every <code>vA."""
-    return set_name(matchup) == 'XvA' or learner(matchup) is not None
+    """
+    A set that names the players it learns from per game in egos.npy: XvA, AvA (every player) and
+    every <code>vA.
+    """
+    return set_name(matchup) in ('XvA', 'AvA') or learner(matchup) is not None
 
 
 def set_dir(matchup: str) -> str:

@@ -132,6 +132,8 @@ VIEW_SETS: Dict[str, tuple[tuple[str, ...], tuple[Callable[[int], bool], str] | 
         for c in CAST
     },
     'xva': (('nofox', 'onefox'), (lambda char: char != FOX_CHARACTER, 'not Fox')),
+    # every player of every game, whatever the character: one agent for the whole cast
+    'ava': (('nofox', 'onefox', 'twofox'), (lambda char: True, 'anyone')),
     'nofox': (('nofox',), None),
     'onefox': (('onefox',), None),
     'twofox': (('twofox',), None),
