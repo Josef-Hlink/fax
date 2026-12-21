@@ -218,6 +218,7 @@ def _gpu_worker(
     models: List[torch.nn.Module] = []
     for weights_path, agent_stats_path in agents:
         agent_cfg = with_model_cfg(cfg, weights_path)
+        assert agent_cfg.model.frame_skip == 1, f'{weights_path}: frame skip plays in the sim only'
         model = Model(Preprocessor(agent_cfg, agent_stats_path), agent_cfg)
         with open(weights_path, 'rb') as f:
             logger.debug(f'Loading model weights from {weights_path}...')

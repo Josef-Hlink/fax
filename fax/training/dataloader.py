@@ -51,6 +51,9 @@ class FAXDataset(Dataset):
             raise ValueError(f'{split_dir(cfg, matchup, split)} is compact: no projectile columns')
         self.preprocessor = Preprocessor(cfg)
         self.window = self.preprocessor.trajectory_sampling_len
+        # with frame skip k, a window is every k-th frame of `span` frames
+        self.skip = cfg.model.frame_skip
+        self.span = (self.window - 1) * self.skip + 1
         # XvA and <code>vA: which players of each replay the set learns from
         self.egos = load_egos(split_dir(cfg, matchup, split)) if is_learner_set(matchup) else None
         # the replays this dataset draws from: all, or with n_replays a subset of the train split.
@@ -63,7 +66,7 @@ class FAXDataset(Dataset):
             assert n <= n_all, f'n_replays is {n}, but the train split has only {n_all} replays'
             self.replays = np.sort(np.random.default_rng(0).permutation(n_all)[:n])
         # replays shorter than a window can't be sampled (none are, at the usual seq_len)
-        self.replays = self.replays[np.diff(self.offsets)[self.replays] >= self.window]
+        self.replays = self.replays[np.diff(self.offsets)[self.replays] >= self.span]
         assert len(self.replays), 'every replay is shorter than a window'
 
     def __len__(self) -> int:
@@ -71,7 +74,7 @@ class FAXDataset(Dataset):
 
     def window_start(self, rng: random.Random, n_frames: int) -> int:
         """Where the window starts in a replay of `n_frames` frames."""
-        return rng.randint(0, n_frames - self.window)
+        return rng.randint(0, n_frames - self.span)
 
     def __getitem__(self, item: tuple[int, int]) -> TensorDict:
         """The sample of replay `item[0]` (of this dataset's replays) whose window and player the
@@ -82,9 +85,12 @@ class FAXDataset(Dataset):
         # read a random window of the replay
         start, end = int(self.offsets[idx]), int(self.offsets[idx + 1])
         start += self.window_start(rng, end - start)
-        rows = self.frames.read(start, self.window)
+        rows = self.frames.read(start, self.span)
         sample_td = convert_ndarray_to_tensordict(
-            {name: widen(rows[name], self.frames.codes.get(name)) for name in self.names}
+            {
+                name: widen(rows[name][:: self.skip], self.frames.codes.get(name))
+                for name in self.names
+            }
         )
 
         # determine ego player

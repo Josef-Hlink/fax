@@ -365,6 +365,8 @@ class Learner:
     def __init__(self, rl: RLConfig, cfg: CFG, device: torch.device) -> None:
         self.rl, self.cfg, self.device = rl, cfg, device
         self.policy, self.start_weights, self.agent_cfg = load_agent(cfg, rl.start, device)
+        # frames per step of the rollouts (frame skip): gamma and lam stay per frame of the game
+        self.skip = self.agent_cfg.model.frame_skip
         value_body, _, _ = load_agent(cfg, rl.start, device)
         self.value = ValueNet(value_body).to(device)
         # with sliding: the passes over whole rollouts, compiled (they share the parameters)
@@ -480,7 +482,11 @@ class Learner:
         for n in sorted(set(n_context)):
             rows = [r for r in range(R) if n_context[r] == n]
             adv[rows, n:], returns[rows, n:] = gae(
-                rewards[rows, n:], values[rows, n:], dones[rows, n:], rl.gamma, rl.lam
+                rewards[rows, n:],
+                values[rows, n:],
+                dones[rows, n:],
+                rl.gamma**self.skip,
+                rl.lam**self.skip,
             )
         scored = torch.zeros(R, T, dtype=torch.bool, device=self.device)
         for r in range(R):
@@ -546,7 +552,7 @@ class Learner:
         self.value.eval()
         self.iteration += 1
         out = {k: float(np.mean(v)) for k, v in stats.items() if v}
-        out['reward_per_min'] = float(rewards[scored].sum() / scored.sum() * 3600)
+        out['reward_per_min'] = float(rewards[scored].sum() / scored.sum() * 3600 / self.skip)
         out['value_mean'] = float(values[scored].mean())
         out['windows'] = len(items)
         out['entropy_coef'] = entropy_coef
@@ -819,6 +825,13 @@ def play_and_learn(
     # with repeat: the learner's last outputs (in the order of learn_pos) and the frames each
     # row still holds them; 0 means it decides on this frame
     assert rl.repeat >= 1, 'repeat must be at least 1'
+    # frame skip k (the models' own, model.frame_skip): every model decides on one frame in k,
+    # and only those frames are seen, recorded and learned from; the others replay the presses
+    skip = models[0].preprocessor.cfg.model.frame_skip
+    assert all(m.preprocessor.cfg.model.frame_skip == skip for m in models), 'mixed frame skip'
+    assert skip == 1 or rl.repeat == 1, 'frame skip or repeat, not both'
+    game_frame = 0  # frames played since the start, to tell which ones decide
+    out = TensorDict({}, batch_size=(0,))  # the last decision's presses (the first frame decides)
     held: Optional[TensorDict] = None
     hold_left = torch.zeros(R, dtype=torch.long, device=device)
     learn_game = learn_rows % n
@@ -860,6 +873,21 @@ def play_and_learn(
                 if streams:
                     streams[int(row_stream[r])].reset(row_pos[r : r + 1].to(device))
             hold_left[learn_game == w] = 0
+            if skip > 1 and game_frame % skip == 0:
+                # the old game's last frame was held and unseen: its last decision books what
+                # that frame changed (the final stock, say), or no frame of the game would
+                rec_info[w, C + t - 1] = last_info[w].to(device)
+        game_frame += 1
+        if (game_frame - 1) % skip:
+            # held: the last decision's presses again, nothing seen or recorded
+            game_frames += 1
+            last_info = info
+            frames_played += n
+            wait_start = time.perf_counter()
+            games.send(out, order)
+            frame = games.frame(30.0)
+            waited += time.perf_counter() - wait_start
+            continue
         full = n_frames >= seq_len
         idx = n_frames.clamp(max=seq_len - 1)
         for key, win in window.items():
@@ -1194,6 +1222,7 @@ def main() -> None:
     weights = [weights_file(cfg.paths.weights, r) for r in run_names]
     pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
     assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
+    assert all(p.cfg.model.frame_skip == 1 for p in pres), 'frame skip plays in the sim only'
     pairs = seat_characters(rl, seats)
     # each emulator plays one stage, drawn from rl.stages
     rng = np.random.default_rng(rl.seed)

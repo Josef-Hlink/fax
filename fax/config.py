@@ -94,10 +94,11 @@ class ModelCFG:
     inputs: str
     heads: str
     pos: str
+    frame_skip: int
 
 
 # What a model field added later meant for the runs before it, when their saved config lacks it
-LEGACY_MODEL_FIELDS = {'pos': 'relative'}
+LEGACY_MODEL_FIELDS = {'pos': 'relative', 'frame_skip': 1}
 
 
 @attr.s(auto_attribs=True, frozen=True)

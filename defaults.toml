@@ -23,6 +23,7 @@ gamma = 0.999
 inputs = "base"
 heads = "detached"
 pos = "rope"
+frame-skip = 1
 [OPTIM]
 lr = 3e-4
 wd = 1e-2

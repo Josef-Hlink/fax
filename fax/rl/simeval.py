@@ -171,6 +171,9 @@ def main() -> None:
     games: List[Dict] = []
     start = time.time()
     steps = 0
+    # a model with frame skip k decides on every k-th frame and holds its presses in between
+    skips = [m.preprocessor.cfg.model.frame_skip for m in models]
+    last_out: list = [None, None]  # each model's last presses
     while (done < quota).any():
         inputs, info, new = frame
         info_np = info.numpy()
@@ -203,26 +206,32 @@ def main() -> None:
         last = info_np
         last_stage = inputs['stage'][:n].numpy().copy()
 
-        full = n_frames >= seq_len
-        idx = n_frames.clamp(max=seq_len - 1)
-        for key, win in window.items():
-            if full.any():
-                win[full, :-1] = win[full, 1:].clone()
-            win[rows, idx] = inputs[key].to(device)
-        n_frames += 1
+        decide = [steps % k == 0 for k in skips]
+        if all(decide):
+            live = rows
+        else:
+            live = torch.cat([g for m, g in enumerate(groups) if decide[m]] + [rows[:0]])
+        if len(live):
+            nf = n_frames[live]
+            full = live[nf >= seq_len]
+            at = nf.clamp(max=seq_len - 1)
+            for key, win in window.items():
+                if len(full):
+                    win[full, :-1] = win[full, 1:].clone()
+                win[live, at] = inputs[key][live.cpu()].to(device)
+            n_frames[live] += 1
+        idx = (n_frames - 1).clamp(min=0, max=seq_len - 1)  # each row's frame in its window
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=not args.fp32):
-            now = window[rows, idx]
-            out = torch.cat(
-                [
-                    streams[m].step(now[g])
-                    if cached[m]
-                    else infer[m](window[g], temperature=1.0)[
-                        torch.arange(len(g), device=device), idx[g]
-                    ]
-                    for m, g in enumerate(groups)
-                ],
-                dim=0,
-            )  # type: ignore
+            for m, g in enumerate(groups):
+                if decide[m]:
+                    last_out[m] = (
+                        streams[m].step(window[g, idx[g]])
+                        if cached[m]
+                        else infer[m](window[g], temperature=1.0)[
+                            torch.arange(len(g), device=device), idx[g]
+                        ]
+                    )
+            out = torch.cat(last_out, dim=0)  # type: ignore
         env.send(out, order)
         frame = env.frame(0)
         assert frame is not None

@@ -466,7 +466,7 @@ if __name__ == '__main__':
     exposed_args = {
         'PATHS': 'mds weights',
         'BASE': 'seed debug wandb n-gpus',
-        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs heads pos',
+        'MODEL': 'n-layers n-heads seq-len emb-dim dropout gamma inputs heads pos frame-skip',
         'OPTIM': 'lr wd b1 b2',
         'TRAINING': '*',  # NOTE: this exposes all exp args
     }
