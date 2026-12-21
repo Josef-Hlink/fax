@@ -55,6 +55,7 @@ from fax.config import CFG, get_cfg_defaults, setup_logger, with_model_cfg
 from fax.eval.run_eval import mock_framedata_as_tensordict, pad_gamestate, share_and_pin_memory
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
+from fax.rl.grouped import group, refresh
 from fax.rl.stream import StreamingPolicy
 from fax.utils.cast import character
 from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
@@ -106,6 +107,8 @@ class RLConfig:
     # play with the cache and learn on whole rollouts over the same sliding window
     # (Model.features_sliding), so the policy that learns is exactly the one that played
     sliding: bool = False
+    # with the cache: every model that plays in one batched step (fax/rl/grouped.py; RoPE models)
+    grouped: bool = False
     precision: str = 'bf16'  # bf16 autocast, or tf32: float32 with TF32 matmuls
     slide_rows: int = 4  # with sliding: players per minibatch
     # a league of the learner's own past selves: this many more frozen opponents, all the start
@@ -745,11 +748,46 @@ def play_and_learn(
         # play draws from a generator of its own: torch.compile, compiling the learner (in a
         # thread, with overlap), saves and later restores the global one
         sampling = torch.Generator(device).manual_seed(rl.seed)
-        for i, (m, g, _) in enumerate(played):
-            streams.append(StreamingPolicy(models[m], len(g), device, dtype))
-            streams[-1].generator = sampling
-            row_stream[g.cpu()] = i
-            row_pos[g.cpu()] = torch.arange(len(g))
+        if rl.grouped:
+            # the rows in `order`, in chunks of one size (a model with more rows has more slots),
+            # each model's last chunk filled up with copies of its first row, whose presses are
+            # dropped: the largest chunk that costs at most an eighth more rows
+            sizes = [len(g) for _, g, _ in played]
+            chunk = next(
+                c
+                for c in range(max(sizes), 0, -1)
+                if sum(-(-s // c) * c for s in sizes) <= 1.125 * sum(sizes)
+            )
+            slot_models, pad_index, real_pos = [], [], []
+            start = 0
+            for (m, g, _), s in zip(played, sizes):
+                k = -(-s // chunk)
+                slot_models += [models[m]] * k
+                real_pos += range(len(pad_index), len(pad_index) + s)
+                pad_index += list(range(start, start + s)) + [start] * (k * chunk - s)
+                start += s
+            pad_index = torch.tensor(pad_index, device=device)  # padded row -> place in order
+            real_pos = torch.tensor(real_pos, device=device)  # place in order -> padded row
+            grouped = group(slot_models)
+            streams.append(StreamingPolicy(grouped, len(pad_index), device, dtype))
+            streams[0].generator = sampling
+            row_pos[order.cpu()] = real_pos.cpu()
+            # the learner's rows come first: rebuilding them goes through a view of their cache
+            own = StreamingPolicy(models[0], 1, device, dtype)
+            own.n, own.rows = len(learn_rows), streams[0].rows[: len(learn_rows)]
+            own.k, own.v = streams[0].k[:, : len(learn_rows)], streams[0].v[:, : len(learn_rows)]
+            own.t = streams[0].t[: len(learn_rows)]
+            logger.info(
+                f'grouped play: {len(slot_models)} slots of {chunk} rows for {sizes} '
+                f'({len(pad_index) - len(order)} padding)'
+            )
+        else:
+            for i, (m, g, _) in enumerate(played):
+                streams.append(StreamingPolicy(models[m], len(g), device, dtype))
+                streams[-1].generator = sampling
+                row_stream[g.cpu()] = i
+                row_pos[g.cpu()] = torch.arange(len(g))
+            own = streams[0]
 
     frame = games.frame(120.0)
     if frame is None:
@@ -833,7 +871,9 @@ def play_and_learn(
         last_info = info
 
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
-            if streams:
+            if rl.grouped:
+                out = streams[0].step(window[order, idx[order]][pad_index])[real_pos]
+            elif streams:
                 now = window[rows, idx]
                 out = torch.cat([s.step(now[g]) for s, (_, g, _) in zip(streams, played)], dim=0)  # type: ignore
             else:
@@ -939,16 +979,18 @@ def play_and_learn(
                     f'league: slot {k} is now iteration {learner.iteration}; {league_iteration}'
                 )
             if streams:
+                if rl.grouped:
+                    refresh(grouped, slot_models)  # the learner's and the league's new parameters
                 # the learner's cache was made by its old parameters
                 g = played[0][1]
                 with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
                     if rl.sliding:
                         # the context: the last C frames, now at the front of the records
-                        streams[0].rebuild_sliding(
+                        own.rebuild_sliding(
                             rec_inputs[:, :C], rec_game[learn_rows % n][:, :C], n_frames[g]
                         )
                     else:
-                        streams[0].rebuild(window[g], n_frames[g])
+                        own.rebuild(window[g], n_frames[g])
             t = 0
             frames_played = 0
             waited = 0.0
