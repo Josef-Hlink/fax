@@ -11,7 +11,8 @@ of patterns and cuts tight around them:
 - a string: the victim hit again and again, each hit within STRING_GAP frames of the last, or
   within COMBO_GAP while the victim could hardly act (in hitstun, tumble, knocked down, teching,
   grabbed or thrown for all but FREE_FRAMES of it): a throw, a tech chase, a juggle
-- a kill confirm: a string whose last hit takes the stock (the victim dies soon after it)
+- a kill confirm: a string whose last hit takes the stock: the victim dies soon after it, free to
+  act for at most KILL_FREE frames before (a fall after it got control back is its own doing)
 - a read: the first hit lands while the victim is committed to a special (a side-B above all),
   an aerial, a smash or its landing lag
 - a shine into a finisher: Fox's or Falco's down-B, then within SHINE_LINK frames an up smash or
@@ -52,6 +53,7 @@ from fax.eval.highlights import (
     MOVE_NAMES,
     SPECIAL_NAMES,
     STAGE_EDGE,
+    _compromised,
     _offstage,
     _player_arrays,
     read_game,
@@ -77,6 +79,7 @@ MULTI_HIT = 15  # percent going up again within this many frames, by the same mo
 KILL_AFTER = (
     300  # a death this soon after the last hit, none between, is its doing (star KOs: ~4 s)
 )
+KILL_FREE = 40  # frames a victim may act between the last hit and its death, for a kill
 SHINE_LINK = 30  # frames from a shine to the finisher it leads into
 LEAD_IN = 18  # frames shown before the first hit
 TAIL = 8  # and after the death or the last hit
@@ -212,6 +215,11 @@ def find_moments(
         until = min(last + KILL_AFTER, later[0] if later else n)
         after = deaths[(deaths > last) & (deaths <= until)]
         kill = len(after) > 0
+        if kill:
+            # free frames from the last damage it took: a hit _hits leaves out may finish it
+            rises = np.flatnonzero(np.diff(victim['percent'][last : after[0]]) > 0)
+            took = last + (int(rises[-1]) + 1 if len(rises) else 0)
+            kill = int((~_compromised(victim['state'][took : after[0]])).sum()) <= KILL_FREE
         finish = int(after[0]) if kill else last
         # the clip: up to MAX_CLIP frames back from the end; a longer string loses its first hits
         end = min(finish + tail, n - 1)
