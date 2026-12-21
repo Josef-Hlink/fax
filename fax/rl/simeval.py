@@ -27,10 +27,13 @@ import torch
 from fax.config import CFG, get_cfg_defaults, with_model_cfg
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
-from fax.rl.sim import SimEnv, SimGames, SimShards
+from fax.rl.sim import STAGE_EMBED, STAGES, SimEnv, SimGames, SimShards
 from fax.rl.stream import StreamingPolicy
 from fax.utils.cast import character
 from fax.utils.runs import log_eval
+
+# the index the model embeds -> the stage's name
+STAGE_NAME = {int(e): s for e, s in zip(STAGE_EMBED, STAGES)}
 
 
 def weights_path(cfg: CFG, agent: str) -> Path:
@@ -73,6 +76,11 @@ def main() -> None:
         '--b-character', default=None, help="b's character, if not a's: a code from cast.py."
     )
     parser.add_argument('--shards', type=int, default=1, help='Processes that step the games.')
+    parser.add_argument(
+        '--stages',
+        default='BATTLEFIELD',
+        help="Every game's stage: 'mix' (the ranked archive's), one or several (fax/rl/sim.py).",
+    )
     parser.add_argument('--out', type=Path, help='Where to write the results (JSON).')
     parser.add_argument(
         '--wandb', action='store_true', help="Log the result as an eval run in a's line."
@@ -118,10 +126,16 @@ def main() -> None:
             data_dir=args.sim_data,
             character=args.character,
             pairs=pairs,
+            stages=args.stages,
         )
         if args.shards > 1
         else SimGames(
-            n, seed=args.seed, data_dir=args.sim_data, character=args.character, pairs=pairs
+            n,
+            seed=args.seed,
+            data_dir=args.sim_data,
+            character=args.character,
+            pairs=pairs,
+            stages=args.stages,
         )
     )
     env = SimEnv(sim, [m.preprocessor for m in models], seats)
@@ -145,6 +159,7 @@ def main() -> None:
     frames = np.zeros(n, dtype=np.int64)
     dealt = np.zeros((n, 2))  # damage dealt this game by port 1 and 2
     last = frame[1].numpy()
+    last_stage = frame[0]['stage'][:n].numpy().copy()  # each lane's stage, as the model embeds it
     games: List[Dict] = []
     start = time.time()
     steps = 0
@@ -166,6 +181,7 @@ def main() -> None:
                         'timeout': bool(p1s > 0 and p2s > 0),
                         'frames': int(frames[w]),
                         'dealt': [float(dealt[w, seats[w].index(m)]) for m in range(2)],
+                        'stage': STAGE_NAME[int(last_stage[w])],
                     }
                 )
                 done[w] += 1
@@ -177,6 +193,7 @@ def main() -> None:
         dealt += rise
         frames += 1
         last = info_np
+        last_stage = inputs['stage'][:n].numpy().copy()
 
         full = n_frames >= seq_len
         idx = n_frames.clamp(max=seq_len - 1)
@@ -236,6 +253,13 @@ def main() -> None:
             ),
             'damage_per_min': round(sum(g['dealt'][m] for g in games) / minutes.sum(), 1),
         }
+        by_stage = {}
+        for stage in STAGES:
+            here = [g for g in games if g['stage'] == stage]
+            if here:
+                won = sum(g['winner'] == m for g in here)
+                by_stage[stage] = {'wins': won, 'games': len(here), 'ci': wilson(won, len(here))}
+        summary['agents'][name]['by_stage'] = by_stage
     summary['frames_per_second'] = round(steps * n / (time.time() - start))
     print(json.dumps(summary, indent=1))
     if args.out:

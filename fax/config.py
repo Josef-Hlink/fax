@@ -119,6 +119,7 @@ class EvalCFG:
     ffw: bool
     character: str
     temperature: float
+    stages: str
 
 
 @attr.s(auto_attribs=True, frozen=True)

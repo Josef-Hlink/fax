@@ -58,7 +58,13 @@ def main() -> None:
     stop_file.unlink(missing_ok=True)
     # each game's characters: dittos, or with opponent_character the anchors' own
     pairs = seat_characters(rl, seats)
-    kw = dict(seed=rl.seed, data_dir=args.sim_data, character=rl.character, pairs=pairs)
+    kw = dict(
+        seed=rl.seed,
+        data_dir=args.sim_data,
+        character=rl.character,
+        pairs=pairs,
+        stages=rl.stages,
+    )
     sim = (
         SimShards(rl.n_workers, args.shards, **kw)
         if args.shards > 1

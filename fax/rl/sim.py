@@ -48,6 +48,7 @@ from fax.utils.constants import (
     SHOULDER_CENTERS,
     STICK_CENTERS,
 )
+from fax.utils.stages import STAGES, stage_weights
 
 if not (getattr(msl, 'FAX_RAW_MISC', False) and getattr(msl, 'FAX_TRIGGER', False)):
     raise ImportError(
@@ -57,7 +58,11 @@ if not (getattr(msl, 'FAX_RAW_MISC', False) and getattr(msl, 'FAX_TRIGGER', Fals
 
 PLAYERS = ('p1', 'p2')
 GAME_FRAMES = 8 * 60 * 60  # the 8-minute timer, from GO
-STAGE_INDEX = MELEE_STAGE_ID_TO_INDEX[melee.Stage.BATTLEFIELD.value]
+_MSL_NAME = {'DREAMLAND': 'DREAM_LAND_N64'}
+_MSL_STAGE = {name: getattr(msl.Stage, _MSL_NAME.get(name, name)) for name in STAGES}
+# a stage's place in STAGES -> the index the model embeds
+STAGE_EMBED = np.array([MELEE_STAGE_ID_TO_INDEX[melee.Stage[name].value] for name in STAGES])
+
 
 # action id -> index the model embeds; ids libmelee does not know become UNKNOWN_ANIMATION
 _UNKNOWN = MELEE_ACTION_ID_TO_INDEX[melee.Action.UNKNOWN_ANIMATION.value]
@@ -90,10 +95,11 @@ def processed_stick(v: np.ndarray) -> np.ndarray:
 
 class SimGames:
     """
-    `n` dittos of `character` (a code from cast.py, or msl.Character's name) on Battlefield
-    that start over when they end; or, given `pairs`, each lane's own characters in port 1
-    and 2. Port 1 is player 0. Inputs for the next frame go in with `act`, `step` plays it;
-    `features` is the frame just played in libmelee's fields, with the inputs that made it.
+    `n` dittos of `character` (a code from cast.py, or msl.Character's name) that start over
+    when they end; or, given `pairs`, each lane's own characters in port 1 and 2. Every game's
+    stage is drawn by `stages` (see stage_weights): Battlefield by default. Port 1 is player 0.
+    Inputs for the next frame go in with `act`, `step` plays it; `features` is the frame just
+    played in libmelee's fields, with the inputs that made it.
     """
 
     def __init__(
@@ -105,8 +111,11 @@ class SimGames:
         first_seeds: Optional[np.ndarray] = None,
         character: str = 'FOX',
         pairs: Optional[Sequence[Tuple[str, str]]] = None,
+        stages: str = 'BATTLEFIELD',
     ):
         self.n = n
+        self.stage_p = stage_weights(stages)
+        self.stage = np.zeros(n, dtype=np.int64)  # each lane's current game: its place in STAGES
         pairs = pairs if pairs is not None else [(character, character)] * n
         assert len(pairs) == n, 'one pair of characters per lane'
         self.pairs = [
@@ -127,9 +136,10 @@ class SimGames:
     def _configure(self, lanes: np.ndarray, seeds: Optional[np.ndarray] = None) -> None:
         if seeds is None:
             seeds = self.rng.integers(0, 2**31, len(lanes))
+        self.stage[lanes] = self.rng.choice(len(STAGES), size=len(lanes), p=self.stage_p)
         configs = [
             msl.MatchConfig(
-                stage=msl.Stage.BATTLEFIELD,
+                stage=_MSL_STAGE[STAGES[self.stage[lane]]],
                 players=tuple(msl.PlayerConfig(c) for c in self.pairs[lane]),
                 seed=int(s),
                 stocks=4,
@@ -190,7 +200,7 @@ class SimGames:
         frame = self.env.current_frame
         out: Dict[str, np.ndarray] = {
             'frame': frame['frame_id'].astype(np.int64),
-            'stage': np.full(self.n, STAGE_INDEX, dtype=np.int64),
+            'stage': STAGE_EMBED[self.stage],
         }
         for i, p in enumerate(PLAYERS):
             s = frame['slots'][:, i]
@@ -280,9 +290,17 @@ def _shard(
     data_dir: Optional[str],
     character: str,
     pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    stages: str = 'BATTLEFIELD',
 ) -> None:
     """A worker of SimShards: steps its own SimGames whenever it is sent the heads to play."""
-    sim = SimGames(n, seed=seed, data_dir=data_dir, character=character, pairs=pairs)
+    sim = SimGames(
+        n,
+        seed=seed,
+        data_dir=data_dir,
+        character=character,
+        pairs=pairs,
+        stages=stages,
+    )
     try:
         conn.send((sim.feature_arrays(), sim.info_array(), np.zeros(n, dtype=np.bool_)))
         while True:
@@ -311,6 +329,7 @@ class SimShards:
         data_dir: Optional[str] = None,
         character: str = 'FOX',
         pairs: Optional[Sequence[Tuple[str, str]]] = None,
+        stages: str = 'BATTLEFIELD',
     ) -> None:
         import multiprocessing as mp
 
@@ -330,6 +349,7 @@ class SimShards:
                     data_dir,
                     character,
                     None if pairs is None else list(pairs[self.bounds[i] : self.bounds[i + 1]]),
+                    stages,
                 ),
                 daemon=True,
             )

@@ -60,6 +60,7 @@ from fax.utils.cast import character
 from fax.utils.emulator_helper import EmulatorManager, Matchup, find_open_udp_ports
 from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
 from fax.utils.runs import PROJECT, line_of, run_info, run_of, summary_fields, weights_file
+from fax.utils.stages import STAGES, stage_weights
 
 HEADS = ('c_stick', 'main_stick', 'buttons', 'shoulder')  # in the order they are decoded
 STOCK_REWARD = 1.0
@@ -80,6 +81,8 @@ class RLConfig:
     opponent_character: str = ''
     # leave the start agent out of the anchors, so only --anchors are played (and n_self dittos)
     no_start_anchor: bool = False
+    # each game's stage: 'mix' (the ranked archive's), one or several (fax/utils/stages.py)
+    stages: str = 'BATTLEFIELD'
     n_workers: int = 10
     n_self: int = 5
     rollout: int = 2048  # frames per player per iteration
@@ -1146,6 +1149,9 @@ def main() -> None:
     pres = [Preprocessor(with_model_cfg(cfg, w), w.with_suffix('.stats.json')) for w in weights]
     assert len({p.seq_len for p in pres}) == 1, 'the agents differ in seq_len'
     pairs = seat_characters(rl, seats)
+    # each emulator plays one stage, drawn from rl.stages
+    rng = np.random.default_rng(rl.seed)
+    stages = rng.choice(STAGES, size=len(seats), p=stage_weights(rl.stages))
     seat_names = ['learner', *opponents(rl)]
     logger.info('Seats: ' + ', '.join(f'{seat_names[a]} v {seat_names[b]}' for a, b in seats))
 
@@ -1201,7 +1207,7 @@ def main() -> None:
                 rank=w,
                 port=ports[w],
                 matchup=Matchup(
-                    'BATTLEFIELD', character(pairs[w][0]).melee, character(pairs[w][1]).melee, 0, 1
+                    str(stages[w]), character(pairs[w][0]).melee, character(pairs[w][1]).melee, 0, 1
                 ),
                 replay_dir=replay_dir,
                 preprocessors=(pres[a], pres[b]),

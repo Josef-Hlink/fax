@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import attr
+import numpy as np
 from tqdm import trange
 import torch
 import torch.multiprocessing as mp
@@ -29,6 +30,7 @@ from fax.utils.runs import character_of
 from fax.utils.constants import Player, get_opponent
 from fax.utils.emulator_helper import EmulatorManager, find_open_udp_ports, Matchup
 from fax.utils.schema import NP_TYPE_BY_COLUMN
+from fax.utils.stages import STAGES, stage_weights
 from fax.utils.gamestate_utils import extract_eval_gamestate_as_tensordict
 from fax.processing.preprocessor import Preprocessor
 
@@ -427,9 +429,12 @@ def run_closed_loop_evaluation(
     if p2_costume == p1_costume and p1_character == p2_character:
         p2_costume = (p1_costume + 1) % len(COSTUME_BY_MATCHUP)
     melee_name = p1_character.melee
+    # each emulator plays one stage, drawn from --stages
+    rng = np.random.default_rng(cfg.base.seed)
+    stages = rng.choice(STAGES, size=n_workers, p=stage_weights(cfg.eval.stages))
     matchups = [
-        Matchup('BATTLEFIELD', melee_name, p2_character.melee, p1_costume, p2_costume)
-        for _ in range(n_workers)
+        Matchup(str(stage), melee_name, p2_character.melee, p1_costume, p2_costume)
+        for stage in stages
     ]
     # for example, ~/Data/fax/replays/eval/MARTH/FvX-ft_vs_cpu
     base_replay_dir = (

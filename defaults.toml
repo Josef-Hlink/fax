@@ -53,3 +53,4 @@ n-workers = 2
 ffw = false
 character = "FOX"
 temperature = 1.0
+stages = "BATTLEFIELD"
