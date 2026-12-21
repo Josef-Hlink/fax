@@ -182,6 +182,11 @@ def features(model: Model, inputs: TensorDict, game: Optional[torch.Tensor] = No
     return model.transformer['ln_f'](x)
 
 
+def masked_mean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """x[mask].mean(), without the host sync of a boolean index."""
+    return torch.where(mask, x, 0.0).sum() / mask.sum()
+
+
 def log_probs(
     model: Model,
     inputs: TensorDict,
@@ -456,6 +461,18 @@ class Learner:
         def games_of(index) -> Optional[torch.Tensor]:
             return game[[row for row, _, _ in index]] if rl.sliding else None
 
+        scored = torch.zeros(R, T, dtype=torch.bool, device=self.device)
+        for r in range(R):
+            scored[r, n_context[r] :] = True
+
+        def rows_of(idx: torch.Tensor) -> Tuple[TensorDict, TensorDict, torch.Tensor, torch.Tensor]:
+            # with sliding, whole players: their inputs, actions, scored frames and game ids
+            return inputs[idx], actions[idx], scored[idx], game[idx]
+
+        def order() -> torch.Tensor:
+            # the items' players, on the GPU in one copy: a copy a minibatch waits on the GPU
+            return torch.tensor([row for row, _, _, _ in items]).to(self.device, non_blocking=True)
+
         # values and old log-probabilities of every scored frame: those of the policy that played
         values = torch.zeros(R, T, device=self.device)
         old_logp = torch.zeros(R, T, device=self.device)
@@ -467,7 +484,17 @@ class Learner:
             else (self.policy, self.policy_fwd)
         )
         with torch.no_grad(), self.autocast():
+            rows = order()
             for i in range(0, len(items), per * 2):
+                if rl.sliding:
+                    # whole players, so no per-row copies (each a host sync)
+                    idx = rows[i : i + per * 2]
+                    x, a, m, g = rows_of(idx)
+                    v = self.value_fwd(x, g).float()
+                    lp, _ = log_probs(played, x, a, g, played_fwd)
+                    values[idx] = torch.where(m, v, 0.0)
+                    old_logp[idx] = torch.where(m, lp.float(), 0.0)
+                    continue
                 x, a, m, index = self.batch(inputs, actions, items[i : i + per * 2])
                 g = games_of(index)
                 v = self.value_fwd(x, g).float()
@@ -488,9 +515,6 @@ class Learner:
                 rl.gamma**self.skip,
                 rl.lam**self.skip,
             )
-        scored = torch.zeros(R, T, dtype=torch.bool, device=self.device)
-        for r in range(R):
-            scored[r, n_context[r] :] = True
         chosen = scored & decided
         a_mean, a_std = adv[chosen].mean(), adv[chosen].std() + 1e-8
         entropy_coef = rl.entropy
@@ -500,33 +524,42 @@ class Learner:
             )
 
         learn_policy = self.iteration >= rl.value_warmup
-        stats: Dict[str, List[float]] = {
+        stats: Dict[str, List[torch.Tensor]] = {
             k: [] for k in ('policy_loss', 'value_loss', 'entropy', 'approx_kl', 'clip_frac')
         }
         self.policy.train()
         self.value.train()
         for _ in range(rl.epochs):
             random.shuffle(items)
+            rows = order()
             for i in range(0, len(items), per):
-                x, a, m, index = self.batch(inputs, actions, items[i : i + per])
-                g = games_of(index)
-                sel_adv = torch.zeros(m.shape, device=self.device)
-                sel_ret = torch.zeros(m.shape, device=self.device)
-                sel_old = torch.zeros(m.shape, device=self.device)
-                pm = torch.zeros(m.shape, dtype=torch.bool, device=self.device)  # policy's frames
-                for b, (row, first, end) in enumerate(index):
-                    sel_adv[b][m[b]] = (adv[row, first:end] - a_mean) / a_std
-                    sel_ret[b][m[b]] = returns[row, first:end]
-                    sel_old[b][m[b]] = old_logp[row, first:end]
-                    pm[b][m[b]] = decided[row, first:end]
+                if rl.sliding:
+                    idx = rows[i : i + per]
+                    x, a, m, g = rows_of(idx)
+                    sel_adv = torch.where(m, (adv[idx] - a_mean) / a_std, 0.0)
+                    sel_ret = torch.where(m, returns[idx], 0.0)
+                    sel_old = torch.where(m, old_logp[idx], 0.0)
+                    pm = m & decided[idx]  # the policy's frames
+                else:
+                    x, a, m, index = self.batch(inputs, actions, items[i : i + per])
+                    g = games_of(index)
+                    sel_adv = torch.zeros(m.shape, device=self.device)
+                    sel_ret = torch.zeros(m.shape, device=self.device)
+                    sel_old = torch.zeros(m.shape, device=self.device)
+                    pm = torch.zeros(m.shape, dtype=torch.bool, device=self.device)
+                    for b, (row, first, end) in enumerate(index):
+                        sel_adv[b][m[b]] = (adv[row, first:end] - a_mean) / a_std
+                        sel_ret[b][m[b]] = returns[row, first:end]
+                        sel_old[b][m[b]] = old_logp[row, first:end]
+                        pm[b][m[b]] = decided[row, first:end]
                 with self.autocast():
                     v = self.value_fwd(x, g).float()
-                value_loss = ((v - sel_ret) ** 2)[m].mean()
+                value_loss = masked_mean((v - sel_ret) ** 2, m)
                 self.value_opt.zero_grad(set_to_none=True)
                 value_loss.backward()
                 nn.utils.clip_grad_norm_(self.value.parameters(), 1.0)
                 self.value_opt.step()
-                stats['value_loss'].append(value_loss.item())
+                stats['value_loss'].append(value_loss.detach())
                 if not learn_policy:
                     continue
                 with self.autocast():
@@ -536,22 +569,23 @@ class Learner:
                 surrogate = torch.min(
                     ratio * sel_adv, ratio.clamp(1 - rl.clip, 1 + rl.clip) * sel_adv
                 )
-                policy_loss = -surrogate[pm].mean() - entropy_coef * ent[pm].mean()
+                policy_loss = -masked_mean(surrogate, pm) - entropy_coef * masked_mean(ent, pm)
                 self.opt.zero_grad(set_to_none=True)
                 policy_loss.backward()
                 nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
                 self.opt.step()
+                # kept on the GPU until the update ends: an .item() a step is a host sync each
                 with torch.no_grad():
-                    stats['policy_loss'].append(policy_loss.item())
-                    stats['entropy'].append(ent[pm].mean().item())
-                    stats['approx_kl'].append(((ratio - 1) - torch.log(ratio))[pm].mean().item())
+                    stats['policy_loss'].append(policy_loss.detach())
+                    stats['entropy'].append(masked_mean(ent, pm))
+                    stats['approx_kl'].append(masked_mean((ratio - 1) - torch.log(ratio), pm))
                     stats['clip_frac'].append(
-                        ((ratio - 1).abs() > rl.clip)[pm].float().mean().item()
+                        masked_mean(((ratio - 1).abs() > rl.clip).float(), pm)
                     )
         self.policy.eval()
         self.value.eval()
         self.iteration += 1
-        out = {k: float(np.mean(v)) for k, v in stats.items() if v}
+        out = {k: float(torch.stack(v).mean()) for k, v in stats.items() if v}
         out['reward_per_min'] = float(rewards[scored].sum() / scored.sum() * 3600 / self.skip)
         out['value_mean'] = float(values[scored].mean())
         out['windows'] = len(items)
