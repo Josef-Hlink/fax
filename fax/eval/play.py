@@ -17,6 +17,7 @@ waits for the agent on every frame, so the agent never misses one; if it is slow
 """
 
 import argparse
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -107,6 +108,10 @@ def play(cfg: CFG, args: argparse.Namespace) -> None:
     replays = cfg.paths.replays / 'human' / weights.stem
     replays.mkdir(parents=True, exist_ok=True)
     home = replays.parent / 'dolphin'  # its own, and kept: a new one compiles every shader again
+    # but not its settings, nor its pipes: Dolphin waits for input on every pipe it finds, also on
+    # one that a run with --cpu left behind
+    for old in ('Config', 'Pipes'):
+        shutil.rmtree(home / old, ignore_errors=True)
     (home / 'Config').mkdir(parents=True, exist_ok=True)
     (home / 'Config' / 'GFX.ini').write_text(
         f'[Settings]\nEFBScale = {SCALES[args.scale]}\nFullAsyncShaderCompilation = True\nShowFPS = False\n'
@@ -138,6 +143,7 @@ def play(cfg: CFG, args: argparse.Namespace) -> None:
     took: List[float] = []
     last: Optional[int] = None
     missed = games = 0
+    told = False
 
     def report() -> None:
         if len(took) > 60:
@@ -198,6 +204,9 @@ def play(cfg: CFG, args: argparse.Namespace) -> None:
             if gamestate.menu_state in (melee.Menu.MAIN_MENU, melee.Menu.PRESS_START):
                 menu.choose_versus_mode(gamestate, ours)
             elif gamestate.menu_state == melee.Menu.CHARACTER_SELECT:
+                if not told:
+                    logger.info('Pick your character on port 1')
+                    told = True
                 menu.choose_character(me, gamestate, ours, cpu_level=0, costume=0)
             elif gamestate.menu_state == melee.Menu.STAGE_SELECT and stage is not None:
                 menu.choose_stage(stage, gamestate, ours, me)
