@@ -193,7 +193,12 @@ def ratings(
             wa2 = rng.binomial(n, (wa + 0.5) / (n + 1))
             resampled[k] = [wa2, n - wa2]
         draws.append(anchored(fit(agents, resampled)))
-    lo, hi = np.percentile(np.array(draws), [2.5, 97.5], axis=0) if draws else (elo, elo)
+    lo, hi = elo, elo
+    if draws:
+        # a resample gets the prior a second time, which pulls lopsided pairs together and every
+        # rating towards the anchor: the spread is right, its centre is not, so centre it on elo
+        spread = np.array(draws) - np.median(draws, axis=0)
+        lo, hi = elo + np.percentile(spread, [2.5, 97.5], axis=0)
 
     played: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
     opponents: Dict[str, set] = defaultdict(set)
