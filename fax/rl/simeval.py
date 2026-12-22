@@ -23,6 +23,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
+from tensordict import TensorDict
 
 from fax.config import CFG, get_cfg_defaults, with_model_cfg
 from fax.model import Model
@@ -47,6 +48,16 @@ def load(cfg: CFG, agent: str, device: torch.device) -> Model:
     model = Model(Preprocessor(agent_cfg, w.with_suffix('.stats.json')), agent_cfg)
     model.load_state_dict(torch.load(w, map_location='cpu'))
     return model.to(device).eval()
+
+
+def sampled(out: TensorDict) -> TensorDict:
+    """A press drawn from every head's logits, as one-hots. Detached heads return plain logits, and
+    SimEnv.send plays the likeliest option of what it gets: undrawn, such an agent stands still."""
+    return out.apply(
+        lambda x: torch.nn.functional.one_hot(
+            torch.distributions.Categorical(logits=x.float()).sample(), x.shape[-1]
+        ).float()
+    )  # type: ignore
 
 
 def wilson(wins: int, games: int) -> List[float]:
@@ -224,13 +235,14 @@ def main() -> None:
         with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=not args.fp32):
             for m, g in enumerate(groups):
                 if decide[m]:
-                    last_out[m] = (
+                    press = (
                         streams[m].step(window[g, idx[g]])
                         if cached[m]
                         else infer[m](window[g], temperature=1.0)[
                             torch.arange(len(g), device=device), idx[g]
                         ]
                     )
+                    last_out[m] = press if models[m].heads == 'autoregressive' else sampled(press)
             out = torch.cat(last_out, dim=0)  # type: ignore
         env.send(out, order)
         frame = env.frame(0)
