@@ -497,6 +497,7 @@ def _loop(
     amp = rl.precision == 'bf16'
     T = rl.rollout
     C = learner.agent_cfg.model.n_layers * learner.seq_len
+    assert not rl.truce_cost or C >= rl.truce_grace * 60, 'the context is shorter than truce_grace'
     # every game's frames, presses and game number, the last C frames of the rollout before first;
     # the games of half h are rows h * m on
     frames = torch.zeros(n, C + T, COLUMNS, device=device)
@@ -519,12 +520,18 @@ def _loop(
         g = torch.cat(rows)  # each learning row's game
         sign = torch.where(learn_rows < m, 1.0, -1.0).repeat(H)[:, None]  # what port 1 wins
         rewards = first[g] * sign
+        costs = None
+        if rl.truce_cost:
+            costs = sp.truce_costs(rl, frames[..., INFO_COLUMNS], game)
+            rewards = rewards - costs[g]
         actions = presses(torch.cat([heads[h][learn_rows] for h in range(H)]))
         R = len(g)
         stats = learner.update(
             views(frames, C + T), actions, rewards, done[g], game[g], [C] * R, None
         )
         stats['learn_seconds'] = time.time() - start
+        if costs is not None:
+            stats['truce_share'] = float((costs[:, C:] > 0).float().mean())
         return stats
 
     results: Dict[str, deque] = {a: deque(maxlen=200) for a in names[1:]}

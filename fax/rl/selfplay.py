@@ -140,6 +140,10 @@ class RLConfig:
     critic_dim: int = 256
     # with critic 'shared': the weight of its loss, a share of the returns' variance
     critic_weight: float = 0.5
+    # both players lose this much a second while nobody has been hit for truce_grace seconds
+    # (0.01 is worth 1% of damage): damage and stocks cancel out between equals, this doesn't
+    truce_cost: float = 0.0
+    truce_grace: float = 5.0
 
 
 def opponents(rl: RLConfig) -> List[str]:
@@ -367,6 +371,27 @@ def emulator_worker(
 
 # ------------------------------------------------------------------------------------------
 # learning
+
+
+def truces(info: torch.Tensor, game: torch.Tensor, grace: int) -> torch.Tensor:
+    """
+    The frames in a truce: nobody was hit and no stock was lost in the last `grace` frames of
+    their game. info (..., T, 4) and game (..., T); the first `grace` frames of T can't tell, so
+    they need to be context.
+    """
+    T = game.shape[-1]
+    event = torch.ones_like(game, dtype=torch.bool)  # the first frame counts as one
+    change = info[..., 1:, :] - info[..., :-1, :]
+    hit = (change[..., 1::2] > 0).any(-1) | (change[..., 0::2] != 0).any(-1)
+    event[..., 1:] = hit | (game[..., 1:] != game[..., :-1])
+    at = torch.arange(T, device=game.device)
+    last = torch.where(event, at, 0).cummax(-1).values
+    return at - last >= grace
+
+
+def truce_costs(rl: RLConfig, info: torch.Tensor, game: torch.Tensor) -> torch.Tensor:
+    """What each frame costs both players, for standing in a truce."""
+    return truces(info, game, round(rl.truce_grace * 60)) * (rl.truce_cost / 60)
 
 
 def rewards_and_dones(
@@ -1377,6 +1402,12 @@ def update_from(
             rec_info[games_of[r]], rec_game[games_of[r]], int(seat_of[r])
         )
     game = rec_game[games_of]
+    truce_share = None
+    if rl.truce_cost:
+        assert C >= rl.truce_grace * 60, 'the context is shorter than truce_grace'
+        costs = truce_costs(rl, rec_info, rec_game)
+        rewards -= costs[games_of]
+        truce_share = float((costs[:, C:] > 0).float().mean())
     # context frames that belong to the game the first new frame is in
     n_ctx = []
     for r in range(R):
@@ -1396,6 +1427,8 @@ def update_from(
         rec_decided[:, lo:],
     )
     stats['learn_seconds'] = time.time() - learn_start
+    if truce_share is not None:
+        stats['truce_share'] = truce_share
     return stats
 
 
@@ -1501,6 +1534,7 @@ def parse_config(
     others = [a for a in args.anchors if a != args.start]
     values['anchors'] = others if values['no_start_anchor'] else [args.start, *others]
     rl = RLConfig(**values)
+    assert rl.truce_cost >= 0, 'truce_cost is what a truce takes away'
     assert rl.anchors or rl.league or rl.n_self == rl.n_workers, 'games with no opponent'
     assert not (rl.opponent_character and rl.league), 'league slots play the learner'
     return rl, args
