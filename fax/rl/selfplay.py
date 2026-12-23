@@ -624,6 +624,7 @@ class Learner:
         # values and old log-probabilities of every scored frame: those of the policy that played
         values = torch.zeros(R, T, device=self.device)
         old_logp = torch.zeros(R, T, device=self.device)
+        old_ent = torch.zeros(R, T, device=self.device)
         self.policy.eval()
         self.value.eval()
         played, played_fwd = (
@@ -639,18 +640,20 @@ class Learner:
                     idx = rows[i : i + per * 2]
                     x, a, m, g = rows_of(idx)
                     v = self.value_fwd(x, g).float()
-                    lp, _ = log_probs(played, x, a, g, played_fwd)
+                    lp, ent = log_probs(played, x, a, g, played_fwd)
                     values[idx, tail] = torch.where(m, v, 0.0)
                     old_logp[idx, tail] = torch.where(m, lp.float(), 0.0)
+                    old_ent[idx, tail] = torch.where(m, ent.float(), 0.0)
                     continue
                 x, a, m, index = self.batch(inputs, actions, items[i : i + per * 2])
                 g = games_of(index)
                 v = self.value_fwd(x, g).float()
-                lp, _ = log_probs(played, x, a, g, played_fwd)
+                lp, ent = log_probs(played, x, a, g, played_fwd)
                 for b, (row, first, end) in enumerate(index):
                     sel = m[b]
                     values[row, first:end] = v[b][sel]
                     old_logp[row, first:end] = lp[b][sel].float()
+                    old_ent[row, first:end] = ent[b][sel].float()
         adv = torch.zeros_like(values)
         returns = torch.zeros_like(values)
         # the players with the same context, at once (with sliding, that's all of them)
@@ -739,6 +742,7 @@ class Learner:
         out['windows'] = len(items)
         out['entropy_coef'] = entropy_coef
         out['decided_share'] = float(chosen.sum() / scored.sum())
+        out['off_policy'] = float(-(old_logp + old_ent)[chosen].mean())
         return out
 
     def update_stretches(
@@ -759,20 +763,25 @@ class Learner:
         decided = torch.ones_like(dones) if decided is None else decided[:, C:]
         self.policy.eval()
         self.value.eval()
-        parts: Dict[str, List[torch.Tensor]] = {k: [] for k in ('v', 'lp', 'mem', 'vmem')}
+        parts: Dict[str, List[torch.Tensor]] = {k: [] for k in ('v', 'lp', 'ent', 'mem', 'vmem')}
         with torch.no_grad(), self.autocast():
             per = rl.slide_rows * 2
             for i in range(0, R, per):
                 x, a, g = inputs[i : i + per], actions[i : i + per], game[i : i + per]
                 logits, mem = self.recall_played(x, g, a)
                 v, vmem = self.recall_value(x, g)
-                parts['lp'].append(press_log_probs(logits, a)[0])
+                lp, ent = press_log_probs(logits, a)
+                parts['lp'].append(lp)
+                parts['ent'].append(ent)
                 parts['v'].append(v.float())
                 # the shared critic's memory is the policy's as it is now: better for both
                 parts['mem'].append(vmem if shared else mem)
                 if not shared:
                     parts['vmem'].append(vmem)
         values, old_logp = torch.cat(parts['v']), torch.cat(parts['lp'])
+        # near 0 if the presses were drawn from the odds the learner gives them: the average
+        # surprise of a press is then the entropy
+        off_policy = float(-(old_logp + torch.cat(parts['ent']))[decided].mean())
         memory = torch.cat(parts['mem'], dim=1)
         value_memory = memory if shared else torch.cat(parts['vmem'], dim=1)
         parts.clear()
@@ -874,6 +883,7 @@ class Learner:
         out['windows'] = kept
         out['entropy_coef'] = entropy_coef
         out['decided_share'] = float(decided.float().mean())
+        out['off_policy'] = off_policy
         return out
 
     def save(self, tag: Optional[str] = None) -> Path:
