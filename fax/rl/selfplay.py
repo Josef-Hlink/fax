@@ -55,6 +55,7 @@ from fax.config import CFG, get_cfg_defaults, setup_logger, with_model_cfg
 from fax.eval.run_eval import mock_framedata_as_tensordict, pad_gamestate, share_and_pin_memory
 from fax.model import Model
 from fax.processing.preprocessor import Preprocessor
+from fax.rl.cropped import features_cropped, features_memory
 from fax.rl.grouped import group, refresh
 from fax.rl.stream import StreamingPolicy
 from fax.utils.cast import character
@@ -125,6 +126,20 @@ class RLConfig:
     # iterations (0: it stays at `entropy`)
     entropy_end: float = 0.0
     entropy_decay: int = 0
+    # with sliding: learn from stretches of this many frames (at most a window, seq_len), what
+    # came before each given and not learned through (features_memory in fax/rl/cropped.py); 0:
+    # from whole rollouts, through their context
+    stretch: int = 0
+    # with stretch: the policy learns only from this share of the stretches, those with the
+    # largest advantages; the critic from all of them
+    keep: float = 1.0
+    # the critic: 'copy' of the start agent; 'small', a new one of critic_layers layers and
+    # critic_dim wide; 'shared', a head on the policy's own transformer (with stretch, keep 1)
+    critic: str = 'copy'
+    critic_layers: int = 2
+    critic_dim: int = 256
+    # with critic 'shared': the weight of its loss, a share of the returns' variance
+    critic_weight: float = 0.5
 
 
 def opponents(rl: RLConfig) -> List[str]:
@@ -153,26 +168,36 @@ def seat_characters(rl: RLConfig, seats: List[Tuple[int, int]]) -> List[Tuple[st
 # networks
 
 
+def value_head(d: int) -> nn.Sequential:
+    head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d // 2), nn.GELU(), nn.Linear(d // 2, 1))
+    nn.init.zeros_(head[-1].weight)
+    nn.init.zeros_(head[-1].bias)
+    return head
+
+
 class ValueNet(nn.Module):
     """The agent's transformer, copied, with a head that predicts the return."""
 
     def __init__(self, model: Model) -> None:
         super().__init__()
         self.body = model
-        d = model.n_embd
-        self.head = nn.Sequential(
-            nn.LayerNorm(d), nn.Linear(d, d // 2), nn.GELU(), nn.Linear(d // 2, 1)
-        )
-        nn.init.zeros_(self.head[-1].weight)
-        nn.init.zeros_(self.head[-1].bias)
+        self.head = value_head(model.n_embd)
+        # over a sliding window, only this many frames at the end (0: all); an attribute, as
+        # torch.compile takes those for constants and an argument for a size that may change
+        self.last = 0
 
     def forward(self, inputs: TensorDict, game: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self.head(features(self.body, inputs, game)).squeeze(-1)
+        return self.head(features(self.body, inputs, game, self.last)).squeeze(-1)
 
 
-def features(model: Model, inputs: TensorDict, game: Optional[torch.Tensor] = None) -> torch.Tensor:
+def features(
+    model: Model, inputs: TensorDict, game: Optional[torch.Tensor] = None, last: int = 0
+) -> torch.Tensor:
     """The transformer's output for every frame, before the heads (as Model.forward); with
-    `game`, over a sliding window (Model.features_sliding)."""
+    `game`, over a sliding window (Model.features_sliding), and with `last`, for that many frames
+    at the end only."""
+    if last:
+        return features_cropped(model, inputs, game, last)
     if game is not None:
         return model.features_sliding(inputs, game)
     x = model._embed_inputs(inputs)
@@ -197,19 +222,63 @@ def log_probs(
     """
     Log-probability of the actions taken and the entropy of the policy, per frame. Every head
     is conditioned on the presses of the heads before it, as when playing. With `game`, over a
-    sliding window: `sliding`, a compiled model.forward_sliding, or else that itself.
+    sliding window: `sliding`, a compiled scorer(model), or else model.forward_sliding.
     """
     if game is None:
         logits = model(inputs, actions)
     else:
         logits = (sliding or model.forward_sliding)(inputs, actions, game=game)
-    logp = torch.zeros(logits.batch_size, device=inputs['gamestate'].device)
+    return press_log_probs(logits, actions)
+
+
+def press_log_probs(logits: TensorDict, actions: TensorDict) -> Tuple[torch.Tensor, torch.Tensor]:
+    """log_probs from the logits of the presses."""
+    logp = torch.zeros(logits.batch_size, device=logits[HEADS[0]].device)
     entropy = torch.zeros_like(logp)
     for head in HEADS:
         lp = F.log_softmax(logits[head].float(), dim=-1)
         logp = logp + (lp * actions[head]).sum(-1)
         entropy = entropy - (lp.exp() * lp).sum(-1)
     return logp, entropy
+
+
+def scorer(model: Model, last: int):
+    """model.forward_sliding, compiled; with `last`, the logits of that many frames at the end of
+    the inputs only, given only their actions."""
+
+    def forward(inputs: TensorDict, actions: TensorDict, game: torch.Tensor) -> TensorDict:
+        return model._decode_autoregressive(features(model, inputs, game, last), actions, 1.0)
+
+    return torch.compile(forward if last else model.forward_sliding)
+
+
+def recaller(body: Model, last: int, out):
+    """Compiled: (inputs, game, *more) -> `out(features, *more)` of the last frames, and the memory
+    their stretches are learned with: every layer's inputs, (n_layers, B, seq_len + last, D)."""
+
+    def forward(inputs: TensorDict, game: torch.Tensor, *more):
+        memory: List[torch.Tensor] = []
+        x = features_cropped(body, inputs, game, last, memory)
+        return out(x, *more), torch.stack(memory)
+
+    return torch.compile(forward)
+
+
+def stretcher(body: Model, out):
+    """Compiled: (inputs, game, memory, *more) -> `out(features, *more)` of the frames of `inputs`,
+    after the ones in `memory`."""
+
+    def forward(inputs: TensorDict, game: torch.Tensor, memory: torch.Tensor, *more):
+        return out(features_memory(body, inputs, game, list(memory.unbind(0))), *more)
+
+    return torch.compile(forward)
+
+
+def small_model(cfg: CFG, stats: Path, layers: int, dim: int) -> Model:
+    """A new model that sees what an agent of `cfg` sees, `layers` deep and `dim` wide."""
+    shape = attr.evolve(cfg.model, n_layers=layers, emb_dim=dim, n_heads=max(1, dim // 64))
+    small = attr.evolve(cfg, model=shape)
+    return Model(Preprocessor(small, stats), small)
 
 
 def load_agent(cfg: CFG, run: str, device: torch.device) -> Tuple[Model, Path, CFG]:
@@ -372,24 +441,45 @@ class Learner:
         self.policy, self.start_weights, self.agent_cfg = load_agent(cfg, rl.start, device)
         # frames per step of the rollouts (frame skip): gamma and lam stay per frame of the game
         self.skip = self.agent_cfg.model.frame_skip
-        value_body, _, _ = load_agent(cfg, rl.start, device)
-        self.value = ValueNet(value_body).to(device)
+        assert rl.critic in ('copy', 'small', 'shared'), f'no critic {rl.critic!r}'
+        if rl.critic == 'copy':
+            value_body, _, _ = load_agent(cfg, rl.start, device)
+        elif rl.critic == 'small':
+            stats = self.start_weights.with_suffix('.stats.json')
+            value_body = small_model(self.agent_cfg, stats, rl.critic_layers, rl.critic_dim)
+        # the shared critic is a head only: its body is the policy's, and learns with the policy
+        self.value: nn.Module = (
+            value_head(self.policy.n_embd) if rl.critic == 'shared' else ValueNet(value_body)
+        ).to(device)
+        self.seq_len = self.agent_cfg.model.seq_len
+        # with sliding: the frames at the end of a pass that it computes, the rollout's, if they
+        # are whole windows (fax/rl/cropped.py); 0: all of them, the context too
+        self.last = rl.rollout if rl.sliding and rl.rollout % self.seq_len == 0 else 0
+        if rl.critic != 'shared':
+            self.value.last = self.last  # type: ignore
         # with sliding: the passes over whole rollouts, compiled (they share the parameters)
-        self.policy_fwd = torch.compile(self.policy.forward_sliding) if rl.sliding else None
+        self.policy_fwd = scorer(self.policy, self.last) if rl.sliding else None
         # with overlap: the weights that played the rollout being learned from
         self.behaviour: Optional[Model] = None
         self.behaviour_fwd = None
         if rl.overlap:
             assert rl.sliding, 'overlap needs sliding'
             self.behaviour = copy.deepcopy(self.policy).eval()
-            self.behaviour_fwd = torch.compile(self.behaviour.forward_sliding)
+            self.behaviour_fwd = scorer(self.behaviour, self.last)
         self.value_fwd = torch.compile(self.value) if rl.sliding else self.value
+        if rl.stretch:
+            assert self.last and self.seq_len % rl.stretch == 0, 'stretches divide a window'
+            self.compile_stretches()
+        else:
+            assert rl.keep == 1.0 and rl.critic != 'shared', 'keep and critic shared need stretch'
         self.opt = torch.optim.AdamW(self.policy.parameters(), lr=rl.lr, weight_decay=0.0)
         self.value_opt = torch.optim.AdamW(
             self.value.parameters(), lr=rl.value_lr, weight_decay=0.0
         )
-        self.seq_len = self.agent_cfg.model.seq_len
         self.iteration = 0
+        # the order of the stretches: a generator of its own, as torch.compile, compiling in
+        # play's thread or the learner's, saves and later restores the global one
+        self.shuffle = torch.Generator(device).manual_seed(rl.seed + 1)
         self.run_dir = cfg.paths.weights / rl.name
         self.run_dir.mkdir(parents=True, exist_ok=True)
         # what run_eval reads of a run: its matchup, the start agent's; and what a resumed run
@@ -411,6 +501,33 @@ class Learner:
             'rl': attr.asdict(rl),
         }
         old_path.write_text(json.dumps(info, indent=1))
+
+    def compile_stretches(self) -> None:
+        """The passes of update_stretches: over the last frames of whole rollouts, without
+        gradient, and over stretches of them."""
+        policy, value, last = self.policy, self.value, self.last
+        played = self.behaviour if self.behaviour is not None else policy
+
+        def presses(model: Model):
+            return lambda x, actions: model._decode_autoregressive(x, actions, 1.0)
+
+        def judge(x: torch.Tensor) -> torch.Tensor:
+            head = value if self.rl.critic == 'shared' else value.head
+            return head(x).squeeze(-1)
+
+        def both(x: torch.Tensor, actions: TensorDict):
+            return presses(policy)(x, actions), judge(x)
+
+        self.recall_played = recaller(played, last, presses(played))
+        self.learn_policy = stretcher(policy, presses(policy))
+        if self.rl.critic == 'shared':
+            assert self.rl.keep == 1.0, 'the shared critic learns from what the policy does'
+            self.recall_value = recaller(policy, last, judge)
+            self.learn_both = stretcher(policy, both)
+            self.learn_head = stretcher(policy, lambda x: judge(x.detach()))
+        else:
+            self.recall_value = recaller(value.body, last, judge)
+            self.learn_value = stretcher(value.body, judge)
 
     def autocast(self):
         return torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.rl.precision == 'bf16')
@@ -443,6 +560,8 @@ class Learner:
         """One PPO update from the players' frames: inputs and actions (R, T), rewards (R, T);
         `decided` (R, T), the frames the policy chose its input on (default: all)."""
         rl = self.rl
+        if rl.stretch:
+            return self.update_stretches(inputs, actions, rewards, dones, game, decided)
         R, T = rewards.shape
         if decided is None:
             decided = torch.ones(R, T, dtype=torch.bool, device=self.device)
@@ -465,9 +584,13 @@ class Learner:
         for r in range(R):
             scored[r, n_context[r] :] = True
 
+        # with sliding, the frames a pass computes: the last ones, or all
+        tail = slice(T - self.last if self.last else 0, T)
+
         def rows_of(idx: torch.Tensor) -> Tuple[TensorDict, TensorDict, torch.Tensor, torch.Tensor]:
-            # with sliding, whole players: their inputs, actions, scored frames and game ids
-            return inputs[idx], actions[idx], scored[idx], game[idx]
+            # with sliding, whole players: their inputs, and the computed frames' actions, whether
+            # they are scored, and all game ids
+            return inputs[idx], actions[idx][:, tail], scored[idx, tail], game[idx]
 
         def order() -> torch.Tensor:
             # the items' players, on the GPU in one copy: a copy a minibatch waits on the GPU
@@ -492,8 +615,8 @@ class Learner:
                     x, a, m, g = rows_of(idx)
                     v = self.value_fwd(x, g).float()
                     lp, _ = log_probs(played, x, a, g, played_fwd)
-                    values[idx] = torch.where(m, v, 0.0)
-                    old_logp[idx] = torch.where(m, lp.float(), 0.0)
+                    values[idx, tail] = torch.where(m, v, 0.0)
+                    old_logp[idx, tail] = torch.where(m, lp.float(), 0.0)
                     continue
                 x, a, m, index = self.batch(inputs, actions, items[i : i + per * 2])
                 g = games_of(index)
@@ -536,10 +659,10 @@ class Learner:
                 if rl.sliding:
                     idx = rows[i : i + per]
                     x, a, m, g = rows_of(idx)
-                    sel_adv = torch.where(m, (adv[idx] - a_mean) / a_std, 0.0)
-                    sel_ret = torch.where(m, returns[idx], 0.0)
-                    sel_old = torch.where(m, old_logp[idx], 0.0)
-                    pm = m & decided[idx]  # the policy's frames
+                    sel_adv = torch.where(m, (adv[idx, tail] - a_mean) / a_std, 0.0)
+                    sel_ret = torch.where(m, returns[idx, tail], 0.0)
+                    sel_old = torch.where(m, old_logp[idx, tail], 0.0)
+                    pm = m & decided[idx, tail]  # the policy's frames
                 else:
                     x, a, m, index = self.batch(inputs, actions, items[i : i + per])
                     g = games_of(index)
@@ -591,6 +714,141 @@ class Learner:
         out['windows'] = len(items)
         out['entropy_coef'] = entropy_coef
         out['decided_share'] = float(chosen.sum() / scored.sum())
+        return out
+
+    def update_stretches(
+        self, inputs: TensorDict, actions: TensorDict, rewards, dones, game, decided=None
+    ) -> Dict[str, float]:
+        """
+        One PPO update from stretches of the players' last `rollout` frames, each learned with the
+        seq_len frames before it as given (features_memory). A pass over everything, without
+        gradient, makes those, the values and the old log-probabilities. The policy learns from
+        the `keep` of the stretches with the largest advantages, the critic from all.
+        """
+        rl, device = self.rl, self.device
+        S, L, c = self.last, self.seq_len, rl.stretch
+        R, T = rewards.shape
+        C, n = T - S, S // c
+        shared = rl.critic == 'shared'
+        actions, rewards, dones = actions[:, C:], rewards[:, C:], dones[:, C:]
+        decided = torch.ones_like(dones) if decided is None else decided[:, C:]
+        self.policy.eval()
+        self.value.eval()
+        parts: Dict[str, List[torch.Tensor]] = {k: [] for k in ('v', 'lp', 'mem', 'vmem')}
+        with torch.no_grad(), self.autocast():
+            per = rl.slide_rows * 2
+            for i in range(0, R, per):
+                x, a, g = inputs[i : i + per], actions[i : i + per], game[i : i + per]
+                logits, mem = self.recall_played(x, g, a)
+                v, vmem = self.recall_value(x, g)
+                parts['lp'].append(press_log_probs(logits, a)[0])
+                parts['v'].append(v.float())
+                # the shared critic's memory is the policy's as it is now: better for both
+                parts['mem'].append(vmem if shared else mem)
+                if not shared:
+                    parts['vmem'].append(vmem)
+        values, old_logp = torch.cat(parts['v']), torch.cat(parts['lp'])
+        memory = torch.cat(parts['mem'], dim=1)
+        value_memory = memory if shared else torch.cat(parts['vmem'], dim=1)
+        parts.clear()
+        adv, returns = gae(rewards, values, dones, rl.gamma**self.skip, rl.lam**self.skip)
+        a_mean, a_std = adv[decided].mean(), adv[decided].std() + 1e-8
+        norm = (adv - a_mean) / a_std
+        entropy_coef = rl.entropy
+        if rl.entropy_decay:
+            entropy_coef += (rl.entropy_end - rl.entropy) * min(
+                1.0, self.iteration / rl.entropy_decay
+            )
+
+        per = rl.slide_rows * n  # stretches in a minibatch: as many frames as slide_rows players
+        everything = torch.arange(R * n, device=device)
+        size = (norm.abs() * decided).view(R, n, c).mean(-1).flatten()
+        # the policy's minibatches: as many as without `keep`, each of only its share
+        few = max(1, round(per * rl.keep))
+        kept = R * n // per * few if rl.keep < 1 else R * n
+        surprising = size.topk(kept).indices if kept < R * n else everything
+        near = torch.arange(L + c, device=device)  # a stretch's frames and the window before
+
+        def batch(picked: torch.Tensor, mem: torch.Tensor):
+            """The stretches' inputs, game ids and memory, and where their frames are."""
+            row, at = (picked // n)[:, None], (picked % n * c)[:, None]
+            frames = at + near[L:] - L
+            x, g = inputs[row, C + frames], game[row, C - L + at + near]
+            return (x, g, mem[:, row, at + near[:L]]), (row, frames)
+
+        learn_policy = self.iteration >= rl.value_warmup
+        stats: Dict[str, List[torch.Tensor]] = {
+            k: [] for k in ('policy_loss', 'value_loss', 'entropy', 'approx_kl', 'clip_frac')
+        }
+        spread = returns.var() + 1e-8
+        self.policy.train()
+        self.value.train()
+
+        def shuffled(which: torch.Tensor):
+            return which[torch.randperm(len(which), device=device, generator=self.shuffle)]
+
+        def step(loss: torch.Tensor, *nets) -> None:
+            for net, opt in nets:
+                opt.zero_grad(set_to_none=True)
+            loss.backward()
+            for net, opt in nets:
+                nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+
+        for _ in range(rl.epochs):
+            if not (shared and learn_policy):
+                for picked in shuffled(everything).split(per):
+                    given, where = batch(picked, value_memory)
+                    with self.autocast():
+                        v = (self.learn_head if shared else self.learn_value)(*given).float()
+                    value_loss = ((v - returns[where]) ** 2).mean()
+                    step(value_loss, (self.value, self.value_opt))
+                    stats['value_loss'].append(value_loss.detach())
+            if not learn_policy:
+                continue
+            for picked in shuffled(surprising).split(few):
+                given, where = batch(picked, memory)
+                a, pm = actions[where], decided[where]
+                with self.autocast():
+                    if shared:
+                        logits, v = self.learn_both(*given, a)
+                    else:
+                        logits = self.learn_policy(*given, a)
+                lp, ent = press_log_probs(logits, a)
+                ratio = torch.exp(lp - old_logp[where])
+                surrogate = torch.min(
+                    ratio * norm[where], ratio.clamp(1 - rl.clip, 1 + rl.clip) * norm[where]
+                )
+                policy_loss = -masked_mean(surrogate, pm) - entropy_coef * masked_mean(ent, pm)
+                if shared:
+                    value_loss = ((v.float() - returns[where]) ** 2).mean()
+                    stats['value_loss'].append(value_loss.detach())
+                    step(
+                        policy_loss + rl.critic_weight * value_loss / spread,
+                        (self.policy, self.opt),
+                        (self.value, self.value_opt),
+                    )
+                else:
+                    step(policy_loss, (self.policy, self.opt))
+                with torch.no_grad():
+                    stats['policy_loss'].append(policy_loss.detach())
+                    stats['entropy'].append(masked_mean(ent, pm))
+                    stats['approx_kl'].append(masked_mean((ratio - 1) - torch.log(ratio), pm))
+                    stats['clip_frac'].append(
+                        masked_mean(((ratio - 1).abs() > rl.clip).float(), pm)
+                    )
+        self.policy.eval()
+        self.value.eval()
+        self.iteration += 1
+        out = {k: float(torch.stack(v).mean()) for k, v in stats.items() if v}
+        out['reward_per_min'] = float(rewards.mean() * 3600 / self.skip)
+        out['value_mean'] = float(values.mean())
+        out['explained'] = float(1 - (returns - values).var() / spread)
+        # how much of the advantages is in the stretches the policy learned from
+        out['kept_adv'] = float(size[surprising].sum() / size.sum())
+        out['windows'] = kept
+        out['entropy_coef'] = entropy_coef
+        out['decided_share'] = float(decided.float().mean())
         return out
 
     def save(self, tag: Optional[str] = None) -> Path:
@@ -707,6 +965,26 @@ def gpu_worker(
             event.set()
 
 
+def wandb_writer(rl: RLConfig, cfg: CFG, learner: Learner):
+    """The run's wandb run, or None without --wandb."""
+    if not rl.wandb:
+        return None
+    import wandb
+
+    start_matchup = run_info(cfg.paths.weights, run_of(rl.start)).get('matchup')
+    return wandb.init(
+        project=learner.wandb_project,
+        name=rl.name,
+        config=attr.asdict(rl)
+        | summary_fields(start_matchup, learner.group, start=rl.start)
+        | {'character': learner.character},
+        job_type='rl',
+        group=learner.group,
+        resume='allow',
+        id=rl.name,
+    )
+
+
 def play_and_learn(
     rl: RLConfig,
     cfg: CFG,
@@ -750,22 +1028,7 @@ def play_and_learn(
     for model in models:
         compiled = torch.compile(model, mode='default')
         infer.append(compiled)
-    writer = None
-    if rl.wandb:
-        import wandb
-
-        start_matchup = run_info(cfg.paths.weights, run_of(rl.start)).get('matchup')
-        writer = wandb.init(
-            project=learner.wandb_project,
-            name=rl.name,
-            config=attr.asdict(rl)
-            | summary_fields(start_matchup, learner.group, start=rl.start)
-            | {'character': learner.character},
-            job_type='rl',
-            group=learner.group,
-            resume='allow',
-            id=rl.name,
-        )
+    writer = wandb_writer(rl, cfg, learner)
 
     # which rows each model plays, and which rows learn
     row_model = torch.tensor([seats[r % n][r // n] for r in range(2 * n)], device=device)

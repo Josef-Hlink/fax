@@ -19,6 +19,7 @@ from loguru import logger
 
 from fax.config import get_cfg_defaults, setup_logger, with_model_cfg
 from fax.processing.preprocessor import Preprocessor
+from fax.rl import fastplay
 from fax.rl.selfplay import (
     opponent_runs,
     opponents,
@@ -41,6 +42,12 @@ def main() -> None:
         parser.add_argument(
             '--shards', type=int, default=1, help='Processes that step the games (fax/rl/sim.py).'
         )
+        parser.add_argument(
+            '--fast',
+            action='store_true',
+            help='Play with fax/rl/fastplay.py: the games in two halves of --shards processes '
+            'each, everything on the card in one launch a frame. Needs --sliding.',
+        )
 
     # many games in a batch, so fewer frames of each per iteration
     rl, args = parse_config(__doc__, extra, n_workers=256, n_self=128, rollout=256)
@@ -56,6 +63,18 @@ def main() -> None:
 
     stop_file = Path('jdh/stop-rl').resolve()
     stop_file.unlink(missing_ok=True)
+    if args.fast:
+        # learning next to the graph replay crashed the card's driver, four times out of four
+        assert not rl.overlap, '--fast plays and learns in turns: leave out --overlap'
+        kw = dict(
+            data_dir=args.sim_data, character=rl.character, stages=rl.stages, sdi_cap=rl.sdi_cap
+        )
+        try:
+            fastplay.play_and_learn(rl, cfg, kw, args.shards, args.resume, stop_file)
+        except KeyboardInterrupt:
+            logger.info('Interrupted')
+        logger.info('Self-play ended')
+        return
     # each game's characters: dittos, or with opponent_character the anchors' own
     pairs = seat_characters(rl, seats)
     kw = dict(
